@@ -87,9 +87,7 @@ class ApplicationSwitcher(Window):
         self._pixbuf_cache: OrderedDict = OrderedDict()
         self._items: list[_SwitcherItem] = []
         self._pending_close = None
-        self._capture = AppCapture.Capture()
-        self._capture.connect("frame-ready", self._on_frame_ready)
-        self._capture.connect("frame-failed", self._on_frame_failed)
+        self._capture: AppCapture.Capture | None = None
         self._addr_to_idx: dict[str, int] = {}
         self._capture_queue: deque[str] = deque()
         self._initial_captures: set[str] = set()
@@ -456,7 +454,7 @@ class ApplicationSwitcher(Window):
             self._addr_to_idx = {w["address"]: i for i, w in enumerate(self.windows)}
 
             use_preview = config().get("switcher.live_preview", True)
-            if use_preview and self._switcher_open:
+            if use_preview and self._switcher_open and self._addr_to_idx:
                 self._capture_queue.extend(self._addr_to_idx)
                 self._capture_pump_id = GLib.idle_add(self._pump_capture_queue)
         except Exception:
@@ -600,7 +598,8 @@ class ApplicationSwitcher(Window):
         self._capture_sources.clear()
         self._capture_queue.clear()
         self._initial_captures.clear()
-        self._capture.cancel_all()
+        if self._capture is not None:
+            self._capture.cancel_all()
 
     def _capture_finished(self, address: str) -> None:
         self._initial_captures.discard(address)
@@ -612,7 +611,7 @@ class ApplicationSwitcher(Window):
     ) -> None:
         def _capture_next() -> bool:
             self._capture_sources.pop(address, None)
-            if self._can_capture(address):
+            if self._capture is not None and self._can_capture(address):
                 self._capture.capture_by_handle(address, 300, 168, wait_for_damage)
             return False
 
@@ -646,11 +645,9 @@ class ApplicationSwitcher(Window):
         self._stop_fade()
         self._stop_captures()
         off_config_change(self._on_config_changed)
-        try:
+        if self._capture is not None:
             self._capture.disconnect_by_func(self._on_frame_ready)
             self._capture.disconnect_by_func(self._on_frame_failed)
-        except Exception:
-            pass
         super().destroy()
 
     def _on_frame_failed(self, _capture, addr, reason):
@@ -662,6 +659,18 @@ class ApplicationSwitcher(Window):
 
     def _pump_capture_queue(self) -> bool:
         self._capture_pump_id = 0
+        if not self._capture_queue or not self._switcher_open:
+            return False
+        if self._capture is None:
+            try:
+                capture = AppCapture.Capture()
+                capture.connect("frame-ready", self._on_frame_ready)
+                capture.connect("frame-failed", self._on_frame_failed)
+                self._capture = capture
+            except Exception:
+                self._capture_queue.clear()
+                logger.exception("Failed to initialize switcher previews")
+                return False
         while (
             self._capture_queue and len(self._initial_captures) < _INITIAL_CAPTURE_LIMIT
         ):

@@ -107,6 +107,8 @@ class ScreenCaptureWindow(Window):
             screen_recorder_service.connect("started", self._on_recording_started),
             screen_recorder_service.connect("stopped", self._on_recording_stopped),
         ]
+        if screen_recorder_service.recording:
+            self._on_recording_started()
 
     def destroy(self):
         for hid in self._recorder_handler_ids:

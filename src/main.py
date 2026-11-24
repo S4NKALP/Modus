@@ -29,10 +29,7 @@ from window.lock import LockScreenWrapper
 from window.notification.notification import ModusNoti
 from window.osd.main import OSDWindow
 from window.panel.main import Panel
-from window.screencapture import ScreenCaptureWindow
 from window.settings.main import get_settings_window
-from window.spotlight.main import SpotlightWindow
-from window.switcher import ApplicationSwitcher
 
 
 def setup_logger():
@@ -95,6 +92,40 @@ class _LazySettingsWindow:
         return getattr(get_settings_window(), name)
 
 
+class _LazyWindow:
+    """Register a shell window with Fabric when it is first accessed."""
+
+    def __init__(self, app, create_window):
+        self._app = app
+        self._create_window = create_window
+        self._window = None
+
+    def __getattr__(self, name):
+        if self._window is None:
+            window = self._create_window()
+            self._app.add_window(window)
+            self._window = window
+        return getattr(self._window, name)
+
+
+def _create_switcher():
+    from window.switcher import ApplicationSwitcher
+
+    return ApplicationSwitcher()
+
+
+def _create_spotlight():
+    from window.spotlight.main import SpotlightWindow
+
+    return SpotlightWindow()
+
+
+def _create_screencapture():
+    from window.screencapture import ScreenCaptureWindow
+
+    return ScreenCaptureWindow()
+
+
 def main():
     set_process_name(APP_NAME)
     load_config()
@@ -111,26 +142,18 @@ def main():
     sysauth.start()
     connect_sysauth_service(sysauth)
 
-    switcher = ApplicationSwitcher()
     panel = Panel()
     modusnoti = ModusNoti()
-    spotlight = SpotlightWindow()
-    panel.set_spotlight_toggle(spotlight.toggle)
     dock = Dock()
     osd = OSDWindow()
-    screencapture = ScreenCaptureWindow()
 
-    # Register windows with the application
-    for w in [
-        panel,
-        modusnoti,
-        osd,
-        switcher,
-        dock,
-        screencapture,
-        spotlight,
-    ]:
-        app.add_window(w)
+    for window in (panel, modusnoti, osd, dock):
+        app.add_window(window)
+
+    switcher = _LazyWindow(app, _create_switcher)
+    spotlight = _LazyWindow(app, _create_spotlight)
+    screencapture = _LazyWindow(app, _create_screencapture)
+    panel.set_spotlight_toggle(lambda: spotlight.toggle())
 
     # Inject into the executing module's namespace (__main__)
     # This allows fabric-cli exec to execute commands flawlessly.
