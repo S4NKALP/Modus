@@ -18,6 +18,7 @@ from fabric.utils import get_relative_path, logger, monitor_file
 from services.config import config
 from services.desktop_widget import DesktopWidgetService
 from services.keyboard_layout import KeyboardLayout
+from services.modus import get_notification_service
 from services.sysauth import SysauthService
 from shared.data import APP_NAME, load_config
 from shared.dialogs.sysauth_dialog import connect_sysauth_service
@@ -150,7 +151,10 @@ def main():
     __main__.settings = _LazySettingsWindow()
     __main__.desktop_widgets = DesktopWidgetService.get_instance()
 
-    app.run()
+    try:
+        app.run()
+    finally:
+        get_notification_service().finish_cache_writes()
 
 
 if __name__ == "__main__":

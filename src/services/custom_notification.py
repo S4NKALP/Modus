@@ -1,4 +1,6 @@
 import json
+import tempfile
+import threading
 from typing import List
 
 from fabric.core.service import Property, Service, Signal
@@ -107,50 +109,7 @@ class CachedNotification(Service):
 
     @Property(dict, "readable")
     def serialized(self) -> dict:
-        """Enhanced serialization with cache metadata - stores only cache keys"""
-        from window.notification.notification import (
-            get_cache_key,
-            get_notification_image_cache_key,
-        )
-
-        # Get better cache keys for icons
-        app_icon_cache_key = None
-        notification_image_cache_key = None
-
-        if self.app_icon:
-            app_icon_cache_key = get_cache_key(self.app_icon, (64, 64), self.app_name)
-
-        # Only try to get notification image cache key if we can safely access image_pixbuf
-        if self.id:
-            try:
-                # First check if we already have the cache key stored
-                if hasattr(self, "cache_metadata") and self.cache_metadata:
-                    notification_image_cache_key = self.cache_metadata.get(
-                        "notification_image_cache_key"
-                    )
-
-                # If not, try to generate it safely
-                if not notification_image_cache_key and hasattr(
-                    self._notification, "image_pixbuf"
-                ):
-                    try:
-                        # Check if image_pixbuf exists and can be accessed without loading from file
-                        image_pixbuf = getattr(self._notification, "image_pixbuf", None)
-                        if image_pixbuf:
-                            notification_image_cache_key = (
-                                get_notification_image_cache_key(self.id, image_pixbuf)
-                            )
-                    except Exception as e:
-                        # If temp file is gone or any other error, just mark as None
-                        logger.warning(
-                            f"[custom_notification] image_pixbuf = getattr(self._notification, 'image_pixbuf'... failed: {e}"
-                        )
-            except Exception as e:
-                # If any error occurs during cache key generation, skip it
-                logger.warning(
-                    f"[custom_notification] if hasattr(self, 'cache_metadata') and self.cache_metadat... failed: {e}"
-                )
-
+        """Snapshot history metadata without decoding notification images."""
         return {
             "cached-id": self.cache_id,
             "id": self.id,
@@ -162,18 +121,11 @@ class CachedNotification(Service):
             "urgency": self.urgency,
             "actions": [(action.identifier, action.label) for action in self.actions],
             "image-file": self.image_file,
-            # Only store image-pixmap if no cache key is available (fallback)
-            "image-pixmap": None,  # Don't store image data, only cache key
+            "image-pixmap": None,
             "time": float(self._notification.time),
-            "timestamp": int(time.time()),
+            "timestamp": self.timestamp,
             "group": self.app_name,  # Group notifications by app name
-            # Enhanced cache metadata - store only cache keys
-            "cache_metadata": {
-                "app_icon_cache_key": app_icon_cache_key,
-                "notification_image_cache_key": notification_image_cache_key,
-                "has_cached_image": notification_image_cache_key is not None,
-                "cache_timestamp": int(time.time()),
-            },
+            "cache_metadata": dict(self.cache_metadata),
         }
 
     def __init__(self, notification: Notification, cache_id: int, **kwargs):
@@ -226,7 +178,10 @@ class CachedNotifications(Notifications):
         self._dont_disturb = False
         self._count = 0
         self._next_cache_id = 1  # Track next available cache ID
-        self._cache_write_source = None  # Debounced JSON write source id
+        self._cache_write_source: int | None = None
+        self._cache_write_lock = threading.Lock()
+        self._pending_cache_snapshot: list[dict] | None = None
+        self._cache_writer: threading.Thread | None = None
         self._session_start_time = int(
             time.time()
         )  # Track session start time for deduplication
@@ -304,34 +259,71 @@ class CachedNotifications(Notifications):
         self.notify("count")
         return self._cached_notifications
 
-    def cache_notifications(self) -> None:
-        """Save cached notifications to a JSON file."""
-        # Ensure cache directory exists
-        os.makedirs(os.path.dirname(NOTIFICATION_CACHE_FILE), exist_ok=True)
-
-        serialized_data = [
-            notif.serialized for notif in self._cached_notifications.values()
-        ]  # Convert to serializable format
-        with open(NOTIFICATION_CACHE_FILE, "w") as file:
-            json.dump(serialized_data, file, indent=4)
-
     def _schedule_cache_write(self) -> None:
-        """Coalesce rapid add/remove JSON writes into a single disk write.
-
-        Each full write re-serializes every cached notification (and
-        recomputes icon cache keys), so bursts should land on one write.
-        """
-        if self._cache_write_source is not None:
-            return
-        self._cache_write_source = GLib.timeout_add(300, self._flush_cache_write)
+        if self._cache_write_source is None:
+            self._cache_write_source = GLib.timeout_add(300, self._flush_cache_write)
 
     def _flush_cache_write(self) -> bool:
         self._cache_write_source = None
         try:
-            self.cache_notifications()
-        except Exception as e:
-            logger.error(f"Failed to save notification cache: {e}")
+            snapshot = [
+                notif.serialized for notif in self._cached_notifications.values()
+            ]
+        except Exception:
+            logger.exception("Failed to snapshot notification history")
+            return False
+
+        with self._cache_write_lock:
+            self._pending_cache_snapshot = snapshot
+            if self._cache_writer is None:
+                self._cache_writer = threading.Thread(
+                    target=self._write_cache_snapshots, name="notification-history"
+                )
+                self._cache_writer.start()
         return False
+
+    def _write_cache_snapshots(self) -> None:
+        while True:
+            with self._cache_write_lock:
+                snapshot = self._pending_cache_snapshot
+                self._pending_cache_snapshot = None
+                if snapshot is None:
+                    self._cache_writer = None
+                    return
+
+            try:
+                self._write_cache_snapshot(snapshot)
+            except Exception:
+                logger.exception("Failed to save notification history")
+
+    @staticmethod
+    def _write_cache_snapshot(snapshot: list[dict]) -> None:
+        cache_dir = os.path.dirname(NOTIFICATION_CACHE_FILE)
+        os.makedirs(cache_dir, exist_ok=True)
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=cache_dir, delete=False
+            ) as file:
+                temporary_path = file.name
+                json.dump(snapshot, file, indent=4)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary_path, NOTIFICATION_CACHE_FILE)
+            temporary_path = None
+        finally:
+            if temporary_path is not None:
+                os.unlink(temporary_path)
+
+    def finish_cache_writes(self) -> None:
+        """Flush the final history state after the GTK loop has exited."""
+        if self._cache_write_source is not None:
+            GLib.source_remove(self._cache_write_source)
+            self._flush_cache_write()
+        with self._cache_write_lock:
+            writer = self._cache_writer
+        if writer is not None:
+            writer.join()
 
     def clear_all_cached_notifications(self):
         """Empty the notifications with enhanced cache cleanup"""
@@ -347,14 +339,14 @@ class CachedNotifications(Notifications):
         cleanup_all_notification_caches()
 
         self._cached_notifications = {}
-        self.cache_notifications()
+        self._schedule_cache_write()
         self._count = 0
         self._next_cache_id = 1  # Reset cache ID counter
         self.notify("count")
         self.clear_all.emit()
 
     def on_notification_added(self, service, notification_id: int) -> None:
-        """Handle notification added and cache it with enhanced metadata - GUARANTEED STORAGE"""
+        """Add a notification to history and cache its display assets."""
         # Don't call super() - we're handling this ourselves
 
         # Import logger at the top of the function
@@ -371,8 +363,6 @@ class CachedNotifications(Notifications):
             cache_notification_icon,
             cache_notification_image,
             get_cache_key,
-            get_notification_image_cache_key,
-            preload_notification_assets,
         )
 
         # Check if this app should be ignored for history (don't cache)
@@ -438,7 +428,6 @@ class CachedNotifications(Notifications):
             self.remove_cached_notification(oldest_id)
             logger.debug(f"History full, pruned oldest notification {oldest_id}")
 
-        # GUARANTEED STORAGE: Always create and store notification to history first
         cache_id = self._next_cache_id
         self._next_cache_id += 1
         self._count += 1
@@ -446,9 +435,6 @@ class CachedNotifications(Notifications):
         cached_notification = CachedNotification(
             notification=notification, cache_id=cache_id
         )
-        # Set cache_id directly since it's read-only property
-        cached_notification._cache_id = cache_id
-
         # Initialize cache metadata (will be populated below)
         cached_notification.cache_metadata = {
             "app_icon_cache_key": None,
@@ -457,7 +443,6 @@ class CachedNotifications(Notifications):
             "cache_timestamp": int(time.time()),
         }
 
-        # IMMEDIATELY store to history before attempting any caching operations
         handler_id = cached_notification.connect(
             "removed-from-cache",
             lambda *args, cid=cache_id: self.remove_cached_notification(
@@ -467,27 +452,11 @@ class CachedNotifications(Notifications):
         self._signal_handlers[cache_id] = handler_id
         self._cached_notifications[cache_id] = cached_notification
 
-        # Save to JSON file immediately - GUARANTEED STORAGE
+        self._schedule_cache_write()
+
         try:
-            self.cache_notifications()
-            logger.debug(f"GUARANTEED: Notification {cache_id} stored to history")
-        except Exception as e:
-            logger.error(
-                f"CRITICAL: Failed to save notification {cache_id} to history: {e}"
-            )
-
-        # Now attempt asset caching (failures here won't affect history storage)
-        try:
-            # Preload assets and store cache metadata
-            preload_notification_assets(notification)
-
-            # Store enhanced cache metadata
-            app_icon_cache_key = None
-            notification_image_cache_key = None
-
             if notification.app_icon:
                 try:
-                    # Only cache at 35x35 to reduce disk usage - headers will scale this down
                     app_icon_cache_key = get_cache_key(
                         notification.app_icon, (64, 64), notification.app_name
                     )
@@ -497,46 +466,22 @@ class CachedNotifications(Notifications):
                     cached_notification.cache_metadata["app_icon_cache_key"] = (
                         app_icon_cache_key
                     )
-                    logger.debug(f"Cached app icon (35x35) for notification {cache_id}")
                 except Exception as e:
                     logger.warning(
                         f"Failed to cache app icon for notification {cache_id}: {e}"
                     )
 
-            if hasattr(notification, "image_pixbuf"):
-                try:
-                    # Safely try to access image_pixbuf
-                    image_pixbuf = getattr(notification, "image_pixbuf", None)
-                    if image_pixbuf:
-                        notification_image_cache_key = get_notification_image_cache_key(
-                            notification.id, image_pixbuf
-                        )
-                        cache_notification_image(
-                            notification.id, image_pixbuf, (128, 128)
-                        )
-                        cached_notification.cache_metadata[
-                            "notification_image_cache_key"
-                        ] = notification_image_cache_key
-                        cached_notification.cache_metadata["has_cached_image"] = True
-                        logger.debug(
-                            f"Cached notification image for notification {cache_id}"
-                        )
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to cache notification image for notification {cache_id}: {e}"
-                    )
-
-            # Update cached notification with final metadata
-            self._cached_notifications[cache_id] = cached_notification
-
-            # Save updated metadata to JSON (debounced - the guaranteed first
-            # write above already persisted the notification itself)
-            self._schedule_cache_write()
-
-        except Exception as e:
-            logger.error(
-                f"Asset caching failed for notification {cache_id}, but notification is still stored: {e}"
-            )
+            image_pixbuf = getattr(notification, "image_pixbuf", None)
+            if image_pixbuf:
+                _, image_key = cache_notification_image(
+                    notification.id, image_pixbuf, (128, 128)
+                )
+                cached_notification.cache_metadata["notification_image_cache_key"] = (
+                    image_key
+                )
+                cached_notification.cache_metadata["has_cached_image"] = bool(image_key)
+        except Exception:
+            logger.exception(f"Failed to cache assets for notification {cache_id}")
 
         # Always emit signals regardless of caching success
         self.notify("count")
