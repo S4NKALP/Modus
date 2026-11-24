@@ -8,10 +8,10 @@ if os.path.isfile(_so_path):
     ctypes.CDLL(_so_path)
 
 # gi.require_version("AppCapture", "1.0")
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 import cairo
-from fabric.utils import Gdk, GdkPixbuf, invoke_repeater, logger
+from fabric.utils import Gdk, GdkPixbuf, GLib, logger
 from fabric.widgets.box import Box
 from fabric.widgets.eventbox import EventBox
 from fabric.widgets.image import Image
@@ -24,6 +24,8 @@ from services.config import config, on_config_change
 from services.modus import close_window, focus_window, get_active_window, get_clients
 from utils.functions import is_special_workspace
 from utils.icon_resolver import IconResolver
+
+_INITIAL_CAPTURE_LIMIT = 4
 
 
 class _SwitcherItem:
@@ -89,8 +91,12 @@ class ApplicationSwitcher(Window):
         self._capture.connect("frame-ready", self._on_frame_ready)
         self._capture.connect("frame-failed", self._on_frame_failed)
         self._addr_to_idx: dict[str, int] = {}
-        self._capture_queue: list[str] = []
-        self._current_capture_addr: str | None = None
+        self._capture_queue: deque[str] = deque()
+        self._initial_captures: set[str] = set()
+        self._capture_sources: dict[str, int] = {}
+        self._capture_pump_id = 0
+        self._fade_id = 0
+        self._switcher_open = False
         self._row_boxes: list[Box] = []
 
         on_config_change(self._on_config_changed)
@@ -129,38 +135,50 @@ class ApplicationSwitcher(Window):
                 for item in self._items:
                     item.button.destroy()
                 self._items.clear()
-            if self.get_visible():
+            if self._switcher_open:
                 self._rebuild()
 
     def show_switcher(self) -> None:
         if not config().get("switcher.window_switcher", True):
             return
+        self._switcher_open = True
         self._rebuild()
         if not self.windows:
+            self.hide_switcher()
             return
 
+        self._stop_fade()
         self.set_opacity(0.0)
         self.show()
         self.ungrab_keyboard()
         self.grab_keyboard()
-        invoke_repeater(16, self._fade_in, initial_call=False)
+        self._fade_id = GLib.timeout_add(16, self._fade_in)
 
     def _fade_in(self):
         current = self.get_opacity()
         if current >= 1.0:
+            self._fade_id = 0
             return False
         self.set_opacity(min(1.0, current + 0.15))
         return True
 
+    def _stop_fade(self) -> None:
+        if self._fade_id:
+            GLib.source_remove(self._fade_id)
+            self._fade_id = 0
+
     def hide_switcher(self) -> None:
-        self.set_opacity(0.0)
-        self._capture_queue.clear()
-        self._current_capture_addr = None
+        self._switcher_open = False
+        self._stop_fade()
+        self._stop_captures()
+        self.ungrab_keyboard()
+        self.hide()
+        for item in self._items:
+            if item.preview_image is not None:
+                item.preview_image.clear()
         if self._pending_close is not None:
             close_window(self._pending_close)
             self._pending_close = None
-        invoke_repeater(150, self.hide, initial_call=False)
-        self.ungrab_keyboard()
 
     def _get_pixbuf(self, class_name: str) -> GdkPixbuf.Pixbuf | None:
         key = (class_name, self.icon_size)
@@ -290,6 +308,8 @@ class ApplicationSwitcher(Window):
             item.name_label.set_opacity(0.0)
 
     def _rebuild(self) -> None:
+        self._stop_captures()
+        self._addr_to_idx.clear()
         try:
             self._prev_index = -1
             self._clear_states()
@@ -299,6 +319,8 @@ class ApplicationSwitcher(Window):
                 self.windows = []
                 for item in self._items:
                     item.button.set_visible(False)
+                    if item.preview_image is not None:
+                        item.preview_image.clear()
                 return
 
             hide_special = config().get("panel.hide_special_workspace", True)
@@ -369,6 +391,8 @@ class ApplicationSwitcher(Window):
                 item.button.set_visible(visible)
 
                 if not visible:
+                    if item.preview_image is not None:
+                        item.preview_image.clear()
                     item.button.remove_style_class("hovered")
                     continue
 
@@ -432,10 +456,9 @@ class ApplicationSwitcher(Window):
             self._addr_to_idx = {w["address"]: i for i, w in enumerate(self.windows)}
 
             use_preview = config().get("switcher.live_preview", True)
-            if use_preview:
-                self._capture_queue = [w["address"] for w in self.windows]
-                self._current_capture_addr = None
-                self._pump_capture_queue()
+            if use_preview and self._switcher_open:
+                self._capture_queue.extend(self._addr_to_idx)
+                self._capture_pump_id = GLib.idle_add(self._pump_capture_queue)
         except Exception:
             logger.exception("Failed to build switcher")
 
@@ -527,9 +550,10 @@ class ApplicationSwitcher(Window):
         self._pending_close = self.windows[idx]["address"]
 
         item = self._items.pop(idx)
-        item.button.set_visible(False)
+        item.button.destroy()
 
         self.windows.pop(idx)
+        self._addr_to_idx = {w["address"]: i for i, w in enumerate(self.windows)}
 
         if not self.windows:
             self.hide_switcher()
@@ -560,28 +584,67 @@ class ApplicationSwitcher(Window):
         event_box.remove_style_class("hovered")
         return False
 
-    def _on_frame_ready(self, _capture, addr, data, width, height, stride):
-        try:
-            full_addr = addr if addr.startswith("0x") else f"0x{addr}"
-            idx = self._addr_to_idx.get(full_addr)
-            if idx is not None and idx < len(self._items):
-                raw = bytearray(data.get_data())
-                surface = cairo.ImageSurface.create_for_data(
-                    raw, cairo.FORMAT_ARGB32, width, height, stride
-                )
-                pixbuf = Gdk.pixbuf_get_from_surface(surface, 0, 0, width, height)
-                item = self._items[idx]
-                if item.preview_image is not None and pixbuf:
-                    item.preview_image.set_from_pixbuf(pixbuf)
+    def _can_capture(self, address: str) -> bool:
+        return (
+            self._switcher_open
+            and address in self._addr_to_idx
+            and config().get("switcher.live_preview", True)
+        )
 
-                if self.get_visible() and config().get("switcher_live_preview", True):
-                    self._capture.capture_by_handle(full_addr, 300, 168, True)
+    def _stop_captures(self) -> None:
+        if self._capture_pump_id:
+            GLib.source_remove(self._capture_pump_id)
+            self._capture_pump_id = 0
+        for source_id in self._capture_sources.values():
+            GLib.source_remove(source_id)
+        self._capture_sources.clear()
+        self._capture_queue.clear()
+        self._initial_captures.clear()
+        self._capture.cancel_all()
+
+    def _capture_finished(self, address: str) -> None:
+        self._initial_captures.discard(address)
+        if self._capture_queue and not self._capture_pump_id:
+            self._capture_pump_id = GLib.idle_add(self._pump_capture_queue)
+
+    def _schedule_capture(
+        self, address: str, delay: int, wait_for_damage: bool
+    ) -> None:
+        def _capture_next() -> bool:
+            self._capture_sources.pop(address, None)
+            if self._can_capture(address):
+                self._capture.capture_by_handle(address, 300, 168, wait_for_damage)
+            return False
+
+        self._capture_sources[address] = GLib.timeout_add(delay, _capture_next)
+
+    def _on_frame_ready(self, _capture, addr, data, width, height, stride):
+        address = addr if addr.startswith("0x") else f"0x{addr}"
+        self._capture_finished(address)
+        if not self._can_capture(address):
+            return
+        try:
+            idx = self._addr_to_idx[address]
+            raw = bytearray(data.get_data())
+            surface = cairo.ImageSurface.create_for_data(
+                raw, cairo.FORMAT_ARGB32, width, height, stride
+            )
+            pixbuf = Gdk.pixbuf_get_from_surface(surface, 0, 0, width, height)
+            item = self._items[idx]
+            if item.preview_image is not None and pixbuf:
+                item.preview_image.set_from_pixbuf(pixbuf)
         except Exception:
             logger.exception("_on_frame_ready error")
+
+        delay = config().get("switcher.live_preview_delay_ms", 200)
+        self._schedule_capture(address, max(1, delay), wait_for_damage=True)
 
     def destroy(self) -> None:
         from services.config import off_config_change
 
+        self._switcher_open = False
+        self._stop_fade()
+        self._stop_captures()
         off_config_change(self._on_config_changed)
         try:
             self._capture.disconnect_by_func(self._on_frame_ready)
@@ -591,31 +654,22 @@ class ApplicationSwitcher(Window):
         super().destroy()
 
     def _on_frame_failed(self, _capture, addr, reason):
-        full_addr = addr if addr.startswith("0x") else f"0x{addr}"
-        logger.debug(f"AppCapture frame-failed for {full_addr}: {reason}")
+        address = addr if addr.startswith("0x") else f"0x{addr}"
+        self._capture_finished(address)
+        logger.debug(f"AppCapture frame-failed for {address}: {reason}")
+        if self._can_capture(address) and reason != "no_export_manager":
+            self._schedule_capture(address, 1000, wait_for_damage=False)
 
-        # Retry failed captures after a delay, in case the window was temporarily minimized or mapping
-        if self.get_visible() and config().get("switcher_live_preview", True):
-            invoke_repeater(
-                1000,
-                lambda: (
-                    self._capture.capture_by_handle(full_addr, 300, 168, False)
-                    if self.get_visible()
-                    else False
-                ),
-                initial_call=False,
-            )
-
-    def _pump_capture_queue(self):
-        use_preview = config().get("switcher.live_preview", True)
-        if not use_preview:
-            return
-
-        # wait_for_damage = False forces an immediate capture so thumbnails populate instantly.
-        for w in self.windows:
-            addr = w["address"]
-            if addr in self._addr_to_idx:
-                self._capture.capture_by_handle(addr, 300, 168, False)
+    def _pump_capture_queue(self) -> bool:
+        self._capture_pump_id = 0
+        while (
+            self._capture_queue and len(self._initial_captures) < _INITIAL_CAPTURE_LIMIT
+        ):
+            address = self._capture_queue.popleft()
+            if self._can_capture(address):
+                self._initial_captures.add(address)
+                self._capture.capture_by_handle(address, 300, 168, False)
+        return False
 
     def grab_keyboard(self):
         try:

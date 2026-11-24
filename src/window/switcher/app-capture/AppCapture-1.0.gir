@@ -54,6 +54,17 @@
         </return-value>
       </method>
 
+      <method name="cancel_all" c:identifier="app_capture_cancel_all">
+        <return-value transfer-ownership="none">
+          <type name="none" c:type="void"/>
+        </return-value>
+        <parameters>
+          <instance-parameter name="self" transfer-ownership="none">
+            <type name="Capture" c:type="AppCapture*"/>
+          </instance-parameter>
+        </parameters>
+      </method>
+
       <glib:signal name="frame-ready" when="last">
         <return-value transfer-ownership="none">
           <type name="none" c:type="void"/>

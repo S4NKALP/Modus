@@ -60,16 +60,7 @@ struct _AppCapture {
     /* Address → wlr_handle table */
     GPtrArray *toplevels;        /* element-type: ToplevelEntry* */
 
-    /* Per-frame state — reset before every capture */
-    int            shm_fd;
-    unsigned char *pixel_data;
-    uint32_t       width;
-    uint32_t       height;
-    uint32_t       stride;
-    uint32_t       format;
-    size_t         shm_size;
-    gint           target_width;
-    gint           target_height;
+    GPtrArray *frames;
 };
 
 G_DEFINE_TYPE(AppCapture, app_capture, G_TYPE_OBJECT)
@@ -82,7 +73,8 @@ static void     request_mapping(AppCapture *self, ToplevelEntry *entry);
 static void     emit_frame_failed(AppCapture *self, const char *address, const char *reason);
 static void     do_capture(AppCapture *self,
                            struct zwlr_foreign_toplevel_handle_v1 *wlr_handle,
-                           const char *address, gboolean wait_for_damage);
+                           const char *address, gint target_width, gint target_height,
+                           gboolean wait_for_damage);
 static struct zwlr_foreign_toplevel_handle_v1 *find_wlr_handle(AppCapture *self,
                                                                const char *addr);
 
@@ -278,6 +270,8 @@ static const struct wl_registry_listener registry_listener = {
  * ========================================================================= */
 typedef struct {
     AppCapture *self;
+    struct hyprland_toplevel_export_frame_v1 *frame;
+    struct wl_buffer *buffer;
     char *address;
     int shm_fd;
     unsigned char *pixel_data;
@@ -291,7 +285,12 @@ typedef struct {
     gboolean wait_for_damage;
 } FrameContext;
 
-static void frame_context_free(FrameContext *ctx) {
+static void frame_context_free(gpointer data)
+{
+    FrameContext *ctx = data;
+    hyprland_toplevel_export_frame_v1_destroy(ctx->frame);
+    if (ctx->buffer)
+        wl_buffer_destroy(ctx->buffer);
     if (ctx->pixel_data && ctx->pixel_data != MAP_FAILED) {
         munmap(ctx->pixel_data, ctx->shm_size);
     }
@@ -300,6 +299,14 @@ static void frame_context_free(FrameContext *ctx) {
     }
     g_free(ctx->address);
     g_free(ctx);
+}
+
+static void frame_fail(FrameContext *ctx, const char *reason)
+{
+    AppCapture *self = ctx->self;
+    g_autofree char *address = g_steal_pointer(&ctx->address);
+    g_ptr_array_remove_fast(self->frames, ctx);
+    emit_frame_failed(self, address, reason);
 }
 
 /* =========================================================================
@@ -333,9 +340,7 @@ static void frame_handle_buffer_done(void *data,
 
     if (ctx->width == 0 || ctx->height == 0 || ctx->stride == 0) {
         g_warning("AppCapture: buffer_done with zero dimensions");
-        hyprland_toplevel_export_frame_v1_destroy(frame);
-        emit_frame_failed(self, ctx->address, "buffer_invalid");
-        frame_context_free(ctx);
+        frame_fail(ctx, "buffer_invalid");
         return;
     }
 
@@ -343,17 +348,13 @@ static void frame_handle_buffer_done(void *data,
     ctx->shm_fd = memfd_create("app-capture-buffer", 0);
     if (ctx->shm_fd < 0) {
         g_warning("AppCapture: memfd_create failed");
-        hyprland_toplevel_export_frame_v1_destroy(frame);
-        emit_frame_failed(self, ctx->address, "alloc_failed");
-        frame_context_free(ctx);
+        frame_fail(ctx, "alloc_failed");
         return;
     }
 
     if (ftruncate(ctx->shm_fd, (off_t)ctx->shm_size) < 0) {
         g_warning("AppCapture: ftruncate failed");
-        hyprland_toplevel_export_frame_v1_destroy(frame);
-        emit_frame_failed(self, ctx->address, "alloc_failed");
-        frame_context_free(ctx);
+        frame_fail(ctx, "alloc_failed");
         return;
     }
 
@@ -363,21 +364,18 @@ static void frame_handle_buffer_done(void *data,
     if (ctx->pixel_data == MAP_FAILED) {
         g_warning("AppCapture: mmap failed");
         ctx->pixel_data = NULL;
-        hyprland_toplevel_export_frame_v1_destroy(frame);
-        emit_frame_failed(self, ctx->address, "alloc_failed");
-        frame_context_free(ctx);
+        frame_fail(ctx, "alloc_failed");
         return;
     }
 
     struct wl_shm_pool *pool = wl_shm_create_pool(self->shm, ctx->shm_fd,
                                                    (int32_t)ctx->shm_size);
-    struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool,
+    ctx->buffer = wl_shm_pool_create_buffer(pool,
         0, (int32_t)ctx->width, (int32_t)ctx->height,
         (int32_t)ctx->stride, ctx->format);
     wl_shm_pool_destroy(pool);
 
-    hyprland_toplevel_export_frame_v1_copy(frame, buffer, ctx->wait_for_damage ? 0 : 1);
-    wl_buffer_destroy(buffer);
+    hyprland_toplevel_export_frame_v1_copy(frame, ctx->buffer, ctx->wait_for_damage ? 0 : 1);
 }
 
 static void frame_handle_flags(void *data,
@@ -388,15 +386,14 @@ static void frame_handle_ready(void *data,
     struct hyprland_toplevel_export_frame_v1 *frame,
     uint32_t tv_sec_hi, uint32_t tv_sec_lo, uint32_t tv_nsec)
 {
+    (void)frame;
     (void)tv_sec_hi; (void)tv_sec_lo; (void)tv_nsec;
     FrameContext *ctx = data;
     AppCapture *self = ctx->self;
 
     if (!ctx->pixel_data) {
         g_warning("AppCapture: ready fired but pixel_data is NULL");
-        hyprland_toplevel_export_frame_v1_destroy(frame);
-        emit_frame_failed(self, ctx->address, "internal");
-        frame_context_free(ctx);
+        frame_fail(ctx, "internal");
         return;
     }
 
@@ -433,26 +430,23 @@ static void frame_handle_ready(void *data,
     int dst_size = dst_stride * target_height;
 
     GBytes *bytes = g_bytes_new(dst_data, dst_size);
-    g_signal_emit(self, signals[SIGNAL_FRAME_READY], 0,
-                  ctx->address, bytes, target_width, target_height, dst_stride);
-
-    g_bytes_unref(bytes);
     cairo_surface_destroy(dst_surface);
     cairo_surface_destroy(src_surface);
+    g_autofree char *address = g_steal_pointer(&ctx->address);
+    g_ptr_array_remove_fast(self->frames, ctx);
 
-    hyprland_toplevel_export_frame_v1_destroy(frame);
-    frame_context_free(ctx);
+    g_signal_emit(self, signals[SIGNAL_FRAME_READY], 0,
+                  address, bytes, target_width, target_height, dst_stride);
+    g_bytes_unref(bytes);
 }
 
 static void frame_handle_failed(void *data,
     struct hyprland_toplevel_export_frame_v1 *frame)
 {
     FrameContext *ctx = data;
-    AppCapture *self = ctx->self;
+    (void)frame;
     g_warning("AppCapture: frame capture failed");
-    hyprland_toplevel_export_frame_v1_destroy(frame);
-    emit_frame_failed(self, ctx->address, "frame_failed");
-    frame_context_free(ctx);
+    frame_fail(ctx, "frame_failed");
 }
 
 static void frame_handle_damage(void *data,
@@ -493,24 +487,26 @@ static struct zwlr_foreign_toplevel_handle_v1 *find_wlr_handle(AppCapture *self,
 
 static void do_capture(AppCapture *self,
                        struct zwlr_foreign_toplevel_handle_v1 *wlr_handle,
-                       const char *address, gboolean wait_for_damage)
+                       const char *address, gint target_width, gint target_height,
+                       gboolean wait_for_damage)
 {
     FrameContext *ctx = g_new0(FrameContext, 1);
     ctx->self = self;
     ctx->address = g_strdup(address);
     ctx->shm_fd = -1;
-    ctx->target_width = self->target_width;
-    ctx->target_height = self->target_height;
+    ctx->target_width = target_width;
+    ctx->target_height = target_height;
     ctx->wait_for_damage = wait_for_damage;
 
-    struct hyprland_toplevel_export_frame_v1 *frame =
+    ctx->frame =
         hyprland_toplevel_export_manager_v1_capture_toplevel_with_wlr_toplevel_handle(
             self->export_manager,
             0,           /* overlay_cursor */
             wlr_handle
         );
 
-    hyprland_toplevel_export_frame_v1_add_listener(frame, &frame_listener, ctx);
+    g_ptr_array_add(self->frames, ctx);
+    hyprland_toplevel_export_frame_v1_add_listener(ctx->frame, &frame_listener, ctx);
     wl_display_flush(self->display);
 }
 
@@ -533,6 +529,8 @@ static void toplevel_entry_free(gpointer data)
 static void app_capture_finalize(GObject *object)
 {
     AppCapture *self = APP_CAPTURE(object);
+    app_capture_cancel_all(self);
+    g_ptr_array_unref(self->frames);
     g_ptr_array_unref(self->toplevels);
     if (self->export_manager)
         hyprland_toplevel_export_manager_v1_destroy(self->export_manager);
@@ -573,9 +571,7 @@ static void app_capture_class_init(AppCaptureClass *klass)
 
 static void app_capture_init(AppCapture *self)
 {
-    self->shm_fd           = -1;
-    self->pixel_data       = NULL;
-    self->shm_size         = 0;
+    self->frames = g_ptr_array_new_with_free_func(frame_context_free);
     self->toplevels        = g_ptr_array_new_with_free_func(toplevel_entry_free);
 
     GdkDisplay *gdk_display = gdk_display_get_default();
@@ -618,14 +614,11 @@ void app_capture_capture_by_handle(AppCapture *self, const gchar *address, gint 
     g_return_if_fail(APP_IS_CAPTURE(self));
     g_return_if_fail(address != NULL);
 
-    if (!self->export_manager) {
-        g_warning("AppCapture: export_manager not available");
+    if (!self->export_manager || !self->shm) {
+        g_warning("AppCapture: export manager or shared memory unavailable");
         emit_frame_failed(self, address, "no_export_manager");
         return;
     }
-
-    self->target_width = target_width;
-    self->target_height = target_height;
 
     /* Strip optional "0x" prefix so matching works regardless of input */
     const gchar *addr = address;
@@ -636,12 +629,20 @@ void app_capture_capture_by_handle(AppCapture *self, const gchar *address, gint 
     struct zwlr_foreign_toplevel_handle_v1 *wlr_handle =
         find_wlr_handle(self, addr);
     if (wlr_handle) {
-        do_capture(self, wlr_handle, addr, wait_for_damage);
+        do_capture(self, wlr_handle, addr, target_width, target_height, wait_for_damage);
         return;
     }
 
-    /* Since Python has a retry loop (invoke_repeater fallback on failure),
-       we don't need a complex C-side pending queue. We just fail immediately
-       and let Python retry 1 second later. */
     emit_frame_failed(self, addr, "not_mapped_yet");
+}
+
+void app_capture_cancel_all(AppCapture *self)
+{
+    g_return_if_fail(APP_IS_CAPTURE(self));
+
+    if (self->frames->len == 0)
+        return;
+
+    g_ptr_array_set_size(self->frames, 0);
+    wl_display_flush(self->display);
 }
