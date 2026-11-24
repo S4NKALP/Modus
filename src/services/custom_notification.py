@@ -134,6 +134,11 @@ class CachedNotification(Service):
         self._cache_id = cache_id
         self.cache_metadata = {}
         self.timestamp = int(time.time())
+        # History renders the cached thumbnail and only needs notification metadata.
+        # Rebuild the actions so their parent does not retain the original image.
+        self._notification = Notification.deserialize(
+            {**self.serialized, "timeout": 0}, **kwargs
+        )
 
 
 class CachedNotifications(Notifications):
@@ -433,7 +438,10 @@ class CachedNotifications(Notifications):
         self._count += 1
 
         cached_notification = CachedNotification(
-            notification=notification, cache_id=cache_id
+            notification=notification,
+            cache_id=cache_id,
+            on_closed=self.do_handle_notification_closed,
+            on_action_invoked=self.do_handle_notification_action_invoke,
         )
         # Initialize cache metadata (will be populated below)
         cached_notification.cache_metadata = {

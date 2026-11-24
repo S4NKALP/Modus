@@ -23,7 +23,6 @@ from window.notification.notification import (
     cleanup_all_notification_caches,
     cleanup_notification_specific_caches,
     get_notification_pixbuf,
-    preload_notification_assets,
 )
 
 
@@ -770,9 +769,6 @@ class NotificationCenter(AppletWindow):
             # Check if this app should be ignored for history (don't add to notification center)
             if app_name in data.NOTIFICATION_IGNORED_APPS_HISTORY:
                 return
-
-            # Preload assets for notification center display (ensure caching consistency)
-            preload_notification_assets(cached_notification._notification)
 
             # Add to groups in sorted order (highest ID first - maintains newest-first ordering)
             notifications_list = self.notification_groups[app_name]
