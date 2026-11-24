@@ -7,7 +7,6 @@ _so_path = get_relative_path("app-capture/builddir/libappcapture.so")
 if os.path.isfile(_so_path):
     ctypes.CDLL(_so_path)
 
-# gi.require_version("AppCapture", "1.0")
 from collections import OrderedDict, deque
 
 import cairo

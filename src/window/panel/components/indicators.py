@@ -455,20 +455,19 @@ class BatteryIndicator(Box):
             logger.warning("No battery detected, hiding indicator")
             self.hide()
             return
-        else:
-            self.show()
+        self.show()
 
-            percentage = self._get_percentage()
-            state = self._get_state()
-            is_charging = state in ["CHARGING", "FULLY_CHARGED"]
+        percentage = self._get_percentage()
+        state = self._get_state()
+        is_charging = state in ["CHARGING", "FULLY_CHARGED"]
 
-            icon_file = self._get_battery_icon_file(percentage, is_charging)
-            tooltip = self.get_battery_tooltip(percentage, state)
-            percentage_text = f"{percentage}%"
+        icon_file = self._get_battery_icon_file(percentage, is_charging)
+        tooltip = self.get_battery_tooltip(percentage, state)
+        percentage_text = f"{percentage}%"
 
-            self.battery_icon.dynamic_file(icon_file)
-            self.battery_button.set_tooltip_text(tooltip)
-            self.battery_label.set_label(percentage_text)
+        self.battery_icon.dynamic_file(icon_file)
+        self.battery_button.set_tooltip_text(tooltip)
+        self.battery_label.set_label(percentage_text)
 
     def on_battery_clicked(self, *args):
         handle_indicator_click(self.battery_window)

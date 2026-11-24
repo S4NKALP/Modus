@@ -60,7 +60,7 @@ def main():
         if command == "lock":
             run_lock()
             return
-        elif command == "spotlight":
+        if command == "spotlight":
             run_spotlight(sys.argv[2:])
             return
 

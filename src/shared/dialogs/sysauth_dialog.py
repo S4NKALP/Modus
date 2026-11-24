@@ -187,7 +187,7 @@ class AuthDialog(Window):
         if keyval == Gdk.KEY_Return or keyval == Gdk.KEY_KP_Enter:
             self._on_ok_clicked()
             return True
-        elif keyval == Gdk.KEY_Escape:
+        if keyval == Gdk.KEY_Escape:
             self._on_cancel_clicked()
             return True
 

@@ -172,7 +172,7 @@ spinner() {
 
     while kill -0 "$pid" 2>/dev/null; do
         printf "\r  %b%s%b %s" "$CYAN" "${spin[i]}" "$RESET" "$message"
-        i=$(((i + 1) % 10))
+        i=$(((i + 1) % ${#spin[@]}))
         sleep 0.1
     done
     wait "$pid" 2>/dev/null

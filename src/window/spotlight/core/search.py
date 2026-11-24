@@ -55,7 +55,7 @@ class SearchPipeline:
         token = SearchToken(query=query)
         self._current_token = token
 
-        keyword_plugin, _kw, _remaining = self._route(query)
+        keyword_plugin, _, _ = self.route(query)
 
         if keyword_plugin:
             self._search_single(keyword_plugin, query, token, callback)
@@ -121,7 +121,7 @@ class SearchPipeline:
             if not token.is_cancelled:
                 self._result_source_id = GLib.idle_add(_fire)
 
-    def _route(self, query: str) -> tuple[PluginEntry | None, str, str]:
+    def route(self, query: str) -> tuple[PluginEntry | None, str, str]:
         stripped = query.strip()
         lower = stripped.lower()
         registry = self._manager.registry
@@ -187,12 +187,10 @@ class SearchPipeline:
                     self._deliver(token, _on_all_done)
 
         def _run(entry: PluginEntry):
-            instance = entry.instance
-            if not instance or token.is_cancelled:
-                _plugin_done()
-                return
-
             try:
+                instance = entry.instance
+                if not instance or token.is_cancelled:
+                    return
                 results = self._safe_search(instance, query, token)
                 self._stamp_results(results, entry)
                 with results_lock:

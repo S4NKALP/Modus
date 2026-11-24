@@ -183,8 +183,7 @@ class BlockProgressBar(Gtk.DrawingArea, Widget):
         if self._is_horizontal():
             min_w = self._block_height
             return (min_w, min_w)
-        else:
-            return (self._block_height, self._block_height)
+        return (self._block_height, self._block_height)
 
     def do_get_preferred_height_for_width(self, width):
         return self.do_get_preferred_height()
@@ -192,11 +191,10 @@ class BlockProgressBar(Gtk.DrawingArea, Widget):
     def do_get_preferred_height(self):
         if self._is_horizontal():
             return (self._block_height, self._block_height)
-        else:
-            block_count = self._block_count
-            total_gaps = max(0, block_count - 1) * self._block_spacing
-            min_h = block_count * self._block_height + total_gaps
-            return (min_h, min_h)
+        block_count = self._block_count
+        total_gaps = max(0, block_count - 1) * self._block_spacing
+        min_h = block_count * self._block_height + total_gaps
+        return (min_h, min_h)
 
     def do_draw(self, cr: cairo.Context) -> bool:
         width = self.get_allocated_width()

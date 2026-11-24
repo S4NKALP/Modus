@@ -126,9 +126,8 @@ class SlideRevealer(Gtk.Overlay):
     def _get_dimensions(self):
         if self.fixed_size:
             return self.fixed_size
-        else:
-            alloc = self.child.get_allocation()
-            return alloc.width, alloc.height
+        alloc = self.child.get_allocation()
+        return alloc.width, alloc.height
 
     def _get_position_at_progress_cached(self, progress):
         w, h = self._cached_dimensions
@@ -136,21 +135,21 @@ class SlideRevealer(Gtk.Overlay):
             # Showing animation: slide from offscreen to onscreen (0,0)
             if self.direction == "left":
                 return -w + w * progress, 0.0
-            elif self.direction == "right":
+            if self.direction == "right":
                 return w - w * progress, 0.0
-            elif self.direction == "top":
+            if self.direction == "top":
                 return 0.0, -h + h * progress
-            elif self.direction == "bottom":
+            if self.direction == "bottom":
                 return 0.0, h - h * progress
         else:
             # Hiding animation: slide from onscreen (0,0) to offscreen
             if self.direction == "left":
                 return -w * progress, 0.0  # Slide left (negative x)
-            elif self.direction == "right":
+            if self.direction == "right":
                 return w * progress, 0.0  # Slide right (positive x)
-            elif self.direction == "top":
+            if self.direction == "top":
                 return 0.0, -h * progress  # Slide up (negative y)
-            elif self.direction == "bottom":
+            if self.direction == "bottom":
                 return 0.0, h * progress  # Slide down (positive y)
         return 0.0, 0.0
 

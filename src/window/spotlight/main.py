@@ -108,9 +108,9 @@ class Spotlight(Box):
         text = entry.get_text()
         self._selected_index = -1
 
-        keyword_entry, _kw, _remaining = self.plugin_service.pipeline._route(text)
+        keyword_entry, keyword, remaining = self.plugin_service.pipeline.route(text)
         if keyword_entry:
-            self._activate_keyword_plugin(keyword_entry, _kw, _remaining)
+            self._activate_keyword_plugin(keyword_entry, keyword, remaining)
             self.plugin_service.pipeline.search_single(
                 keyword_entry, text, self._on_search_results
             )

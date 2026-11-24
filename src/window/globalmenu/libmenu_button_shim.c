@@ -29,18 +29,16 @@ static gboolean do_emit(gpointer data) {
 }
 
 void gtk_menu_item_activate(GtkMenuItem *menu_item) {
+    orig_gtk_menu_item_activate orig =
+        (orig_gtk_menu_item_activate)dlsym(RTLD_NEXT, "gtk_menu_item_activate");
+
     if (in_hook) {
-        orig_gtk_menu_item_activate orig =
-            (orig_gtk_menu_item_activate)dlsym(RTLD_NEXT, "gtk_menu_item_activate");
         orig(menu_item);
         return;
     }
+
     in_hook = 1;
-
-    orig_gtk_menu_item_activate orig =
-        (orig_gtk_menu_item_activate)dlsym(RTLD_NEXT, "gtk_menu_item_activate");
     orig(menu_item);
-
     in_hook = 0;
 
     /* After real activate, schedule synthetic button-release-event so apps

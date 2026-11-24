@@ -44,8 +44,7 @@ def setup_logger():
     ]:
         logger.disable(log)
 
-    _debug = config().get("general.debug", False)
-    if not _debug:
+    if not config().get("general.debug", False):
         logger.disable("modus_plugin_builtin_emoji")
     else:
         logger.enable("fabric")
@@ -70,17 +69,17 @@ def setup_css(app):
     app.set_css()
 
     css_monitors = []
-    for root, dirs, files in os.walk(get_relative_path("styles/")):
+    for root, _, _ in os.walk(get_relative_path("styles/")):
         monitor = monitor_file(root)
         monitor.connect("changed", lambda *_: set_css())
         css_monitors.append(monitor)
 
-    def cleanup_css_monitors(*args):
-        for m in css_monitors:
+    def cleanup_css_monitors(*_):
+        for monitor in css_monitors:
             try:
-                m.cancel()
-            except Exception as e:
-                logger.warning(f"[main] m.cancel() failed: {e}")
+                monitor.cancel()
+            except Exception as error:
+                logger.warning(f"[main] Could not cancel CSS monitor: {error}")
 
     app.connect("shutdown", cleanup_css_monitors)
 
@@ -132,7 +131,7 @@ def main():
     setup_logger()
 
     # Initialize the Application first so it can manage styles globally
-    app = Application(f"{APP_NAME}")
+    app = Application(APP_NAME)
 
     # Set up styling before creating windows to prevent unstyled flashes
     setup_css(app)

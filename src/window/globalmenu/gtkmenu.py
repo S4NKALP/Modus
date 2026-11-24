@@ -390,19 +390,16 @@ class GtkMenuClient:
                             path=act_path,
                         )
                         return
-                    else:
-                        params_arr = self._build_activate_params(
-                            action_info, action_target
-                        )
-                        self._call(
-                            "org.gtk.Actions",
-                            "Activate",
-                            GLib.Variant("(sava{sv})", (action_name, params_arr, {})),
-                            path=act_path,
-                        )
-                        if pid and item_label:
-                            atspi_activate_menu_item(pid, item_label)
-                        return
+                    params_arr = self._build_activate_params(action_info, action_target)
+                    self._call(
+                        "org.gtk.Actions",
+                        "Activate",
+                        GLib.Variant("(sava{sv})", (action_name, params_arr, {})),
+                        path=act_path,
+                    )
+                    if pid and item_label:
+                        atspi_activate_menu_item(pid, item_label)
+                    return
                 except Exception as e:
                     logger.warning(
                         f"[gtkmenu] if ( use_change_state and action_info and action_info.sta... failed: {e}"
@@ -719,16 +716,15 @@ class ActionMenuClient:
                     ),
                 )
                 return
-            else:
-                params_arr = self._build_activate_params(action_info, action_target)
-                self._call(
-                    "org.gtk.Actions",
-                    "Activate",
-                    GLib.Variant("(sava{sv})", (action_name, params_arr, {})),
-                )
-                if pid and item_label:
-                    atspi_activate_menu_item(pid, item_label)
-                return
+            params_arr = self._build_activate_params(action_info, action_target)
+            self._call(
+                "org.gtk.Actions",
+                "Activate",
+                GLib.Variant("(sava{sv})", (action_name, params_arr, {})),
+            )
+            if pid and item_label:
+                atspi_activate_menu_item(pid, item_label)
+            return
         except Exception as e:
             logger.error(f"[ActionMenuClient] click failed: {e}")
 

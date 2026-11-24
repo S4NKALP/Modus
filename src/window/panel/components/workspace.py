@@ -179,8 +179,7 @@ class WorkspaceIndicator(Box):
     def _get_button_factory(self):
         if self._current_config.get("hide_special_workspace", True):
             return self._create_filtered_button
-        else:
-            return lambda ws_id: self._create_button_with_hover(ws_id)
+        return lambda ws_id: self._create_button_with_hover(ws_id)
 
     def _create_filtered_button(self, ws_id):
         if self._current_config.get(

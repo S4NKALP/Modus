@@ -59,15 +59,10 @@ class ClipboardPlugin(SpotlightPlugin):
             self._db_debounce_id = 0
 
     def search(self, query: str, token: Any) -> list[SearchResult]:
-        q = query.strip()
-        if q.lower().startswith("clipboard "):
-            q = q[10:].strip()
-        elif q.lower() == "clipboard":
-            q = ""
-        elif q.lower().startswith("clip "):
-            q = q[5:].strip()
-        elif q.lower() == "clip":
-            q = ""
+        query = query.strip()
+        prefix, _, remainder = query.partition(" ")
+        if prefix.lower() in self.keywords:
+            query = remainder.lstrip()
 
         if self._monitor is None and os.path.exists(CLIPBOARD_DB_PATH):
             self._request_history_refresh()
@@ -77,8 +72,8 @@ class ClipboardPlugin(SpotlightPlugin):
             history = self._history
         if token.is_cancelled:
             return []
-        filtered = self._filter_entries(history, q)
-        return self._build_results(filtered, q, token)
+        filtered = self._filter_entries(history, query)
+        return self._build_results(filtered, query, token)
 
     def _setup_file_monitor(self) -> None:
         parent = Gio.File.new_for_path(os.path.dirname(CLIPBOARD_DB_PATH))
@@ -275,6 +270,10 @@ class ClipboardPlugin(SpotlightPlugin):
                 return None
 
     def _make_action(self, entry: dict):
+        def _paste() -> bool:
+            trigger_paste_shortcut(0)
+            return False
+
         def _action():
             raw = entry["raw"]
             if entry["type"] == "image":
@@ -286,7 +285,7 @@ class ClipboardPlugin(SpotlightPlugin):
                 decoded = self._cliphist_decode(raw)
                 copied = bool(decoded) and copy_text(decoded.decode())
             if copied:
-                GLib.timeout_add(50, lambda: (trigger_paste_shortcut(0), False)[1])
+                GLib.timeout_add(50, _paste)
 
         return _action
 

@@ -121,9 +121,8 @@ class InhibitService(Service):
         if self.active:
             self.disable()
             return False
-        else:
-            self.enable()
-            return True
+        self.enable()
+        return True
 
 
 def get_inhibit_service() -> InhibitService:

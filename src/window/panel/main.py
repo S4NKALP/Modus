@@ -287,7 +287,6 @@ class Panel(Window):
         if bluetooth_visible:
             self.bluetooth_indicator.update_state()
 
-        # Center (notch)
         if panel.get("notch", True):
             self.center_box.children = [self.notch]
         else:

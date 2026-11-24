@@ -123,7 +123,7 @@ def cache_notification_icon(source, size=(48, 48), app_name=None):
 
             return pixbuf
 
-        elif hasattr(source, "scale_simple"):
+        if hasattr(source, "scale_simple"):
             # Already a pixbuf - cache it directly with optimized flow
             cache_key = get_unified_cache_key(source, size, app_name)
 
@@ -708,8 +708,7 @@ class NotificationWidget(Box):
             pixbuf = GdkPixbuf.Pixbuf.new_from_file(icon_path)
             if pixbuf:
                 return pixbuf.scale_simple(width, height, GdkPixbuf.InterpType.BILINEAR)
-            else:
-                return get_fallback_notification_icon((width, height))
+            return get_fallback_notification_icon((width, height))
         except Exception as e:
             logger.error(f"Failed to load or scale icon: {e}")
             return get_fallback_notification_icon((width, height))

@@ -358,10 +358,9 @@ class Pomodoro(AppletWindow):
             self.time_left -= 1
             self._update_display()
             return True
-        else:
-            self._timeout_id = None
-            self._finish_session()
-            return False
+        self._timeout_id = None
+        self._finish_session()
+        return False
 
     def _finish_session(self):
         if self.state == PomodoroState.FOCUS:

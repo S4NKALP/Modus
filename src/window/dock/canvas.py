@@ -1139,7 +1139,7 @@ class DockCanvas(Gtk.DrawingArea):
         ws = client.get("workspace", {})
         if isinstance(ws, dict):
             return ws.get("id")
-        elif isinstance(ws, (int, str)):
+        if isinstance(ws, (int, str)):
             try:
                 return int(ws)
             except (ValueError, TypeError) as e:

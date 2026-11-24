@@ -11,8 +11,7 @@ hl.on("hyprland.start", function()
 		"pgrep -x hypridle >/dev/null || uwsm app -- hypridle",
 		"cd " .. modus .. " && uwsm app -- uv run python start.py",
 	}
-	for i = 1, #cmds do
-		local cmd = cmds[i]
+	for _, cmd in ipairs(cmds) do
 		hl.exec_cmd(cmd)
 	end
 end)

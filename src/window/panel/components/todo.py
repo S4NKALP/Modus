@@ -85,20 +85,6 @@ class TodoItem(Box):
         )
         self.text_entry.connect("activate", self._save_edit)
 
-        # Priority indicator
-        # priority_symbols = {"high": "🔴", "medium": "🟡", "low": "🟢"}
-        #
-        # self.priority_label = Label(
-        #     label=priority_symbols.get(self.todo_data["priority"], "🟡"),
-        #     name="todo-priority-label",
-        # )
-        # self.priority_button = Button(
-        #     name="todo-priority",
-        #     size=(20, 20),
-        #     child=self.priority_label,
-        #     on_clicked=self._cycle_priority,
-        # )
-        #
         # Edit button - using SVG icon
         self.edit_icon = svg_file(
             "todo/edit.svg",
@@ -144,14 +130,6 @@ class TodoItem(Box):
     def _toggle_completion(self, *_):
         """Toggle todo completion status"""
         get_todo_service().toggle_todo(self.todo_data["id"])
-
-    def _cycle_priority(self, *_):
-        """Cycle through priority levels"""
-        priorities = ["low", "medium", "high"]
-        current_priority = self.todo_data.get("priority", "medium")
-        current_index = priorities.index(current_priority)
-        new_priority = priorities[(current_index + 1) % len(priorities)]
-        get_todo_service().set_priority(self.todo_data["id"], new_priority)
 
     def _start_edit(self, *_):
         """Start editing the todo text"""
