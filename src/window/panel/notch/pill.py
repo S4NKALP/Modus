@@ -1,10 +1,9 @@
 from fabric.widgets.box import Box
-from fabric.widgets.centerbox import CenterBox
 from fabric.widgets.shapes import Corner
 
 
 class NotchPill(Box):
-    def __init__(self, center_widget, v_align="center", **kwargs):
+    def __init__(self, center_widget, v_align="start", **kwargs):
         super().__init__(
             name="panel-notch-wrap",
             orientation="h",
@@ -17,25 +16,23 @@ class NotchPill(Box):
         self.left_corner = Corner(
             name="panel-notch-corner",
             orientation="top-right",
-            size=20,
+            size=12,
             h_align="start",
             v_align="start",
         )
         self.right_corner = Corner(
             name="panel-notch-corner",
             orientation="top-left",
-            size=20,
+            size=12,
             h_align="end",
             v_align="start",
         )
         self.center_widget = center_widget
-        self.notch_box = CenterBox(
+        self.notch_box = Box(
             name="panel-notch",
             orientation="h",
             h_align="center",
-            v_align="center",
-            start_children=self.left_corner,
-            center_children=center_widget,
-            end_children=self.right_corner,
+            v_align="start",
+            children=[self.left_corner, center_widget, self.right_corner],
         )
         self.add(self.notch_box)

@@ -100,21 +100,19 @@
 
 }
 
-#panel-notch {
-    margin: 0 20px;
+#panel-notch-wrap {
+    margin-bottom: 4px;
+}
+
+#panel-notch-stack,
+#panel-notch-corner {
+    background-color: @background;
 }
 
 #panel-notch-stack {
-    background-color: @glass-surface-solid;
-    border-radius: 0 0 18px 18px;
+    border-radius: 0 0 apply(radius-lg) apply(radius-lg);
     min-width: 200px;
     min-height: 32px;
-}
-
-
-#panel-notch-corner {
-    background-color: @background;
-    border-radius: 0;
 }
 
 #panel-notch-stack #panel-button {

@@ -152,21 +152,9 @@ class LockScreen(Window):
         self.lock = lock
         self.content = ContentBox(self.on_activate)
         self.lock_notch = NotchPill(
-            center_widget=Box(
+            center_widget=CenterBox(
                 name="panel-notch-stack",
-                h_expand=True,
-                children=[
-                    CenterBox(
-                        name="notch-idle",
-                        h_expand=True,
-                        end_children=[
-                            Box(
-                                name="notch-idle-icon",
-                                children=[svg_file("notch/lock.svg", size=16)],
-                            ),
-                        ],
-                    ),
-                ],
+                center_children=svg_file("notch/lock.svg", size=16, v_align="center"),
             ),
         )
         super().__init__(

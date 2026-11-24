@@ -6,15 +6,7 @@
   background-color: transparent;
 }
 
-#lockscreen-bg #panel-notch-corner {
-  background-color: @glass-surface-solid;
-}
-
 #indicator-box {
-  margin-right: 10px;
-}
-
-#notch-idle-icon {
   margin-right: 10px;
 }
 
