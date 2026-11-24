@@ -169,13 +169,16 @@ class DesktopWidgetWindow(WaylandWindow):
         self._old_w = 0
         self._old_h = 0
         self._ready = False
+        self._destroying = False
         self._in_size_allocate = False
         self._edit_mode = False
 
         self._dragging_key: str | None = None
         self._dragging_eb: Gtk.EventBox | None = None
         self._drag_drop_success: bool = False
-        self._input_rebuild_pending: bool = False
+        self._initial_build_source = 0
+        self._directory_reload_source = 0
+        self._input_rebuild_source = 0
         self._context_menu: Gtk.Menu | None = None
 
         self._root = Box(h_expand=True, v_expand=True)
@@ -208,11 +211,12 @@ class DesktopWidgetWindow(WaylandWindow):
         self._setup_drag_dest()
         self._setup_file_monitor()
 
-        GLib.timeout_add(50, self._initial_build)
+        self._initial_build_source = GLib.timeout_add(50, self._initial_build)
 
     # lifecycle
 
     def _initial_build(self) -> bool:
+        self._initial_build_source = 0
         self._ready = True
         alloc = self.get_allocation()
         if alloc.width > 1:
@@ -221,6 +225,29 @@ class DesktopWidgetWindow(WaylandWindow):
         self.rebuild()
         self._fade_in()
         return False
+
+    def destroy(self) -> None:
+        if self._destroying:
+            return
+        self._destroying = True
+        self._config_monitor.disconnect(self._config_monitor_handler)
+        self._config_monitor.cancel()
+        for source_id in (
+            self._initial_build_source,
+            self._directory_reload_source,
+            self._input_rebuild_source,
+        ):
+            if source_id:
+                GLib.source_remove(source_id)
+        self._initial_build_source = 0
+        self._directory_reload_source = 0
+        self._input_rebuild_source = 0
+        self._fade_in_animator.stop()
+        self._fade_out_animator.stop()
+        for widget in self._children.values():
+            self._destroy_widget(widget)
+        self._children.clear()
+        super().destroy()
 
     # fade
 
@@ -267,19 +294,22 @@ class DesktopWidgetWindow(WaylandWindow):
             os.makedirs(_CONFIG_DESKTOP_DIR, exist_ok=True)
         config_dir = Gio.File.new_for_path(_CONFIG_DESKTOP_DIR)
         monitor = config_dir.monitor_directory(Gio.FileMonitorFlags.NONE, None)
-        monitor.connect("changed", self._on_config_changed)
+        self._config_monitor_handler = monitor.connect(
+            "changed", self._on_config_changed
+        )
         self._config_monitor = monitor
 
     def _on_config_changed(self, _monitor, _file, _other, event_type) -> None:
         logger.info(f"[DesktopWidgets] file monitor event: {event_type}")
-        if event_type in (
+        if not self._directory_reload_source and event_type in (
             Gio.FileMonitorEvent.CREATED,
             Gio.FileMonitorEvent.DELETED,
             Gio.FileMonitorEvent.CHANGED,
         ):
-            GLib.idle_add(self._on_widget_dir_changed)
+            self._directory_reload_source = GLib.idle_add(self._on_widget_dir_changed)
 
     def _on_widget_dir_changed(self) -> bool:
+        self._directory_reload_source = 0
         current_files = {
             f[:-3]
             for f in os.listdir(_CONFIG_DESKTOP_DIR)
@@ -297,7 +327,8 @@ class DesktopWidgetWindow(WaylandWindow):
                 _user_widget_modules.pop(mod_name, None)
         DesktopWidgetRegistry.unregister_user_keys(stale_keys)
         _load_user_widgets()
-        self.rebuild()
+        if self._ready:
+            self.rebuild()
         return False
 
     # right-click context menu
@@ -510,14 +541,24 @@ class DesktopWidgetWindow(WaylandWindow):
 
     # widget management
 
+    def _destroy_widget(self, container: Gtk.EventBox) -> None:
+        child = container.get_child()
+        if child is not None:
+            # Run Python widget teardown before destroying its GTK container.
+            try:
+                child.destroy()
+            except Exception:
+                logger.exception("Failed to clean up desktop widget")
+        self._fixed.remove(container)
+        container.destroy()
+
     def rebuild(self) -> None:
         _ensure_widget_modules()
         self._dragging_eb = None
         self._dragging_key = None
 
         for widget in self._children.values():
-            self._fixed.remove(widget)
-            widget.destroy()
+            self._destroy_widget(widget)
         self._children.clear()
 
         entries = position_manager.get_widgets(self._monitor_id)
@@ -571,8 +612,7 @@ class DesktopWidgetWindow(WaylandWindow):
     def remove_widget(self, key: str) -> None:
         widget = self._children.pop(key, None)
         if widget:
-            self._fixed.remove(widget)
-            widget.destroy()
+            self._destroy_widget(widget)
             self._schedule_input_rebuild()
 
     def _force_refresh(self):
@@ -585,13 +625,11 @@ class DesktopWidgetWindow(WaylandWindow):
     # partial input region — only widget areas capture events, empty desktop passes through
 
     def _schedule_input_rebuild(self) -> None:
-        if self._input_rebuild_pending:
-            return
-        self._input_rebuild_pending = True
-        GLib.idle_add(self._do_input_rebuild)
+        if not self._destroying and not self._input_rebuild_source:
+            self._input_rebuild_source = GLib.idle_add(self._do_input_rebuild)
 
     def _do_input_rebuild(self) -> bool:
-        self._input_rebuild_pending = False
+        self._input_rebuild_source = 0
         self._rebuild_input_region()
         return False
 

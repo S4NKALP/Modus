@@ -27,9 +27,6 @@ class DesktopWidgetService(Service):
 
         self._sync_monitors()
 
-        for mid, win in self._windows.items():
-            win.rebuild()
-
     def _sync_monitors(self) -> None:
         display = Gdk.Display.get_default()
         current = set(range(display.get_n_monitors()))

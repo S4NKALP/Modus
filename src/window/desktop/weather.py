@@ -33,13 +33,18 @@ class DesktopWeatherWidget(Box):
         self._layout_labels()
 
         self._service = WeatherServiceBackend.get_default()
-        self._service.connect("notify::is-loading", self._on_service_update)
-        self._service.connect("notify::temperature", self._on_service_update)
-        self._service.connect("notify::weather-icon", self._on_service_update)
-        self._service.connect("notify::weather-description", self._on_service_update)
-        self._service.connect("notify::location", self._on_service_update)
-        self._service.connect("notify::daily-forecast", self._on_service_update)
-        self._service.connect("notify::weather-gradient", self._on_service_update)
+        self._service_handlers = [
+            self._service.connect(f"notify::{name}", self._on_service_update)
+            for name in (
+                "is-loading",
+                "temperature",
+                "weather-icon",
+                "weather-description",
+                "location",
+                "daily-forecast",
+                "weather-gradient",
+            )
+        ]
         self._on_service_update(self._service, None)
 
     def _create_labels(self):
@@ -123,12 +128,9 @@ class DesktopWeatherWidget(Box):
             toplevel.queue_resize()
 
     def destroy(self):
-        try:
-            self._service.disconnect_by_func(self._on_service_update)
-        except ValueError as e:
-            logger.warning(
-                f"[widget] self._service.disconnect_by_func(self._on_service_update) failed: {e}"
-            )
+        for handler_id in self._service_handlers:
+            self._service.disconnect(handler_id)
+        self._service_handlers.clear()
         super().destroy()
 
 
