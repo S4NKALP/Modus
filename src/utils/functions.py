@@ -15,6 +15,7 @@ from typing import Dict, NamedTuple, Optional, TypeVar, cast
 from fabric.utils import (
     Gdk,
     GdkPixbuf,
+    Gio,
     Gtk,
     cairo,
     exec_shell_command_async,
@@ -159,13 +160,17 @@ def copy_text(text: str) -> bool:
 
 def copy_image(image_path: str) -> bool:
     try:
-        with open(image_path, "rb") as f:
-            image_data = f.read()
-        result = subprocess.run(
-            ["wl-copy", "--type", "image/png"],
-            input=image_data,
-            timeout=5,
-        )
+        with open(image_path, "rb") as image_file:
+            content_type, _ = Gio.content_type_guess(image_path, image_file.read(512))
+            mime_type = Gio.content_type_get_mime_type(content_type)
+            if not mime_type or not mime_type.startswith("image/"):
+                mime_type = "image/png"
+            image_file.seek(0)
+            result = subprocess.run(
+                ["wl-copy", "--type", mime_type],
+                stdin=image_file,
+                timeout=5,
+            )
         return result.returncode == 0
     except FileNotFoundError:
         try:
