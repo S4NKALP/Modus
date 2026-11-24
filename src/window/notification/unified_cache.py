@@ -3,15 +3,21 @@ import time
 import uuid
 from collections import OrderedDict
 
-from fabric.utils import GdkPixbuf, Gtk, get_relative_path, logger, os
+from fabric.utils import GdkPixbuf, GLib, Gtk, get_relative_path, logger, os
 
 import shared.data as data
 
 # Unified notification cache directory (for both app icons and notification images)
 UNIFIED_NOTIFICATION_CACHE_DIR = os.path.join(data.CACHE_DIR, "notifications")
 
-_MEMORY_PIXBUF_CACHE: OrderedDict[str, GdkPixbuf.Pixbuf] = OrderedDict()
+_MEMORY_PIXBUF_CACHE: OrderedDict[tuple[str, str], GdkPixbuf.Pixbuf] = OrderedDict()
 _MEMORY_CACHE_MAX = 64
+_MEMORY_CACHE_MAX_BYTES = 4 * 1024 * 1024
+_MEMORY_CACHE_WARM_BYTES = 2 * 1024 * 1024
+_MEMORY_CACHE_IDLE_SECONDS = 30
+_memory_cache_bytes = 0
+_memory_cache_last_access = 0.0
+_memory_cache_trim_source = 0
 
 _theme_name_cache: str | None = None
 _theme_name_cache_time: float = 0.0
@@ -128,11 +134,47 @@ def save_to_cache(pixbuf, cache_key, size=None):
         return None, None
 
 
+def _evict_oldest_pixbuf() -> None:
+    global _memory_cache_bytes
+    _, pixbuf = _MEMORY_PIXBUF_CACHE.popitem(last=False)
+    _memory_cache_bytes -= pixbuf.get_byte_length()
+
+
+def _trim_idle_pixbufs() -> bool:
+    global _memory_cache_trim_source
+    _memory_cache_trim_source = 0
+    if _memory_cache_bytes <= _MEMORY_CACHE_WARM_BYTES:
+        return False
+
+    elapsed = time.monotonic() - _memory_cache_last_access
+    if elapsed < _MEMORY_CACHE_IDLE_SECONDS:
+        _memory_cache_trim_source = GLib.timeout_add_seconds(
+            max(1, int(_MEMORY_CACHE_IDLE_SECONDS - elapsed) + 1),
+            _trim_idle_pixbufs,
+        )
+    else:
+        while _memory_cache_bytes > _MEMORY_CACHE_WARM_BYTES:
+            _evict_oldest_pixbuf()
+    return False
+
+
+def _touch_pixbuf_cache() -> None:
+    global _memory_cache_last_access, _memory_cache_trim_source
+    if _memory_cache_bytes > _MEMORY_CACHE_WARM_BYTES:
+        _memory_cache_last_access = time.monotonic()
+        if not _memory_cache_trim_source:
+            _memory_cache_trim_source = GLib.timeout_add_seconds(
+                _MEMORY_CACHE_IDLE_SECONDS, _trim_idle_pixbufs
+            )
+
+
 def get_from_cache(cache_key, size=None):
     """Get a cached asset or return None if not found"""
-    mem_key = f"{cache_key}:{size}"
+    global _memory_cache_bytes
+    mem_key = (cache_key, str(size))
     if mem_key in _MEMORY_PIXBUF_CACHE:
         _MEMORY_PIXBUF_CACHE.move_to_end(mem_key)
+        _touch_pixbuf_cache()
         return _MEMORY_PIXBUF_CACHE[mem_key]
     try:
         cache_path = os.path.join(UNIFIED_NOTIFICATION_CACHE_DIR, f"{cache_key}.png")
@@ -143,9 +185,16 @@ def get_from_cache(cache_key, size=None):
                 )
             else:
                 pixbuf = GdkPixbuf.Pixbuf.new_from_file(cache_path)
-            while len(_MEMORY_PIXBUF_CACHE) >= _MEMORY_CACHE_MAX:
-                _MEMORY_PIXBUF_CACHE.popitem(last=False)
-            _MEMORY_PIXBUF_CACHE[mem_key] = pixbuf
+            byte_length = pixbuf.get_byte_length()
+            if byte_length <= _MEMORY_CACHE_MAX_BYTES:
+                while (
+                    len(_MEMORY_PIXBUF_CACHE) >= _MEMORY_CACHE_MAX
+                    or _memory_cache_bytes + byte_length > _MEMORY_CACHE_MAX_BYTES
+                ):
+                    _evict_oldest_pixbuf()
+                _MEMORY_PIXBUF_CACHE[mem_key] = pixbuf
+                _memory_cache_bytes += byte_length
+                _touch_pixbuf_cache()
             return pixbuf
     except Exception as e:
         logger.warning(f"Failed to load cached asset: {e}")
@@ -154,6 +203,7 @@ def get_from_cache(cache_key, size=None):
 
 def cleanup_cache(cache_key=None):
     """Clean up unified cache - specific key or all"""
+    global _memory_cache_bytes, _memory_cache_trim_source
     try:
         ensure_cache_dir()
 
@@ -164,9 +214,9 @@ def cleanup_cache(cache_key=None):
             )
             if os.path.exists(cache_path):
                 os.unlink(cache_path)
-            mem_keys = [k for k in _MEMORY_PIXBUF_CACHE if k.startswith(cache_key)]
+            mem_keys = [k for k in _MEMORY_PIXBUF_CACHE if k[0] == cache_key]
             for k in mem_keys:
-                _MEMORY_PIXBUF_CACHE.pop(k, None)
+                _memory_cache_bytes -= _MEMORY_PIXBUF_CACHE.pop(k).get_byte_length()
         else:
             # Remove all cached assets
             for filename in os.listdir(UNIFIED_NOTIFICATION_CACHE_DIR):
@@ -177,6 +227,14 @@ def cleanup_cache(cache_key=None):
                     except Exception as e:
                         logger.warning(f"Failed to cleanup cache file {filename}: {e}")
             _MEMORY_PIXBUF_CACHE.clear()
+            _memory_cache_bytes = 0
+
+        if (
+            _memory_cache_bytes <= _MEMORY_CACHE_WARM_BYTES
+            and _memory_cache_trim_source
+        ):
+            GLib.source_remove(_memory_cache_trim_source)
+            _memory_cache_trim_source = 0
     except Exception as e:
         logger.warning(f"Failed to cleanup cache: {e}")
 
