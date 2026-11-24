@@ -119,6 +119,7 @@ class Spotlight(Box):
         self._deactivate_keyword_plugin()
 
         if not text.strip():
+            self.plugin_service.pipeline.cancel()
             self._clear_viewport()
             self.header_icon.set_from_icon_name("system-search-symbolic", 16)
             return

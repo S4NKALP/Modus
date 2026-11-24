@@ -1,5 +1,7 @@
 import threading
+from collections import deque
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Callable
 
 from fabric.utils import GLib, logger
@@ -25,14 +27,18 @@ class SearchToken:
         return self._cancelled.is_set()
 
 
+_MAX_SEARCH_WORKERS = 4
+
+
 class SearchPipeline:
     """Async search pipeline that routes queries and merges results."""
 
     def __init__(self, manager: PluginManager):
         self._manager = manager
         self._current_token: SearchToken | None = None
-        self._pending_threads: list[threading.Thread] = []
-        self._pending_idle_ids: list[int] = []
+        self._pending_jobs: deque[Callable[[], None]] = deque()
+        self._worker_count = 0
+        self._result_source_id: int | None = None
         self._lock = threading.Lock()
 
     def search(
@@ -71,18 +77,49 @@ class SearchPipeline:
         self._cancel_current()
 
     def _cancel_current(self) -> None:
-        if self._current_token:
-            self._current_token.cancel()
         with self._lock:
-            for t in self._pending_threads:
-                t.join(timeout=0.1)
-            self._pending_threads.clear()
-            for source_id in self._pending_idle_ids:
-                try:
-                    GLib.source_remove(source_id)
-                except Exception as e:
-                    logger.debug(f"[search] Failed to remove source {source_id}: {e}")
-            self._pending_idle_ids.clear()
+            if self._current_token:
+                self._current_token.cancel()
+                self._current_token = None
+            self._pending_jobs.clear()
+            if self._result_source_id is not None:
+                GLib.source_remove(self._result_source_id)
+                self._result_source_id = None
+
+    def _submit(self, *jobs: Callable[[], None]) -> None:
+        with self._lock:
+            self._pending_jobs.extend(jobs)
+            new_workers = min(len(jobs), _MAX_SEARCH_WORKERS - self._worker_count)
+            for _ in range(new_workers):
+                threading.Thread(target=self._work, daemon=True).start()
+                self._worker_count += 1
+
+    def _work(self) -> None:
+        while True:
+            with self._lock:
+                if not self._pending_jobs:
+                    self._worker_count -= 1
+                    return
+                job = self._pending_jobs.popleft()
+            try:
+                job()
+            except Exception:
+                logger.exception("[SearchPipeline] Search job failed")
+            finally:
+                del job
+
+    def _deliver(self, token: SearchToken, callback: Callable[[], None]) -> None:
+        def _fire() -> bool:
+            with self._lock:
+                if token.is_cancelled:
+                    return False
+                self._result_source_id = None
+            callback()
+            return False
+
+        with self._lock:
+            if not token.is_cancelled:
+                self._result_source_id = GLib.idle_add(_fire)
 
     def _route(self, query: str) -> tuple[PluginEntry | None, str, str]:
         stripped = query.strip()
@@ -114,45 +151,12 @@ class SearchPipeline:
             try:
                 results = self._safe_search(instance, query, token)
                 self._stamp_results(results, entry)
-                if not token.is_cancelled:
-
-                    def _fire():
-                        with self._lock:
-                            try:
-                                self._pending_idle_ids.remove(source_id)
-                            except ValueError as e:
-                                logger.warning(
-                                    f"[search] self._pending_idle_ids.remove(source_id) failed: {e}"
-                                )
-                        callback(results)
-                        return False
-
-                    source_id = GLib.idle_add(_fire)
-                    with self._lock:
-                        self._pending_idle_ids.append(source_id)
             except Exception as e:
                 logger.error(f"[SearchPipeline] Error searching {entry.id}: {e}")
-                if not token.is_cancelled:
+                results = []
+            self._deliver(token, lambda: callback(results))
 
-                    def _fire_err():
-                        with self._lock:
-                            try:
-                                self._pending_idle_ids.remove(source_id)
-                            except ValueError as e:
-                                logger.warning(
-                                    f"[search] self._pending_idle_ids.remove(source_id) failed: {e}"
-                                )
-                        callback([])
-                        return False
-
-                    source_id = GLib.idle_add(_fire_err)
-                    with self._lock:
-                        self._pending_idle_ids.append(source_id)
-
-        thread = threading.Thread(target=_run, daemon=True)
-        with self._lock:
-            self._pending_threads.append(thread)
-        thread.start()
+        self._submit(_run)
 
     def _global_search(
         self,
@@ -175,31 +179,17 @@ class SearchPipeline:
             merged = self._merge_results(collected)
             callback(merged)
 
-        def _plugin_done(plugin_id: str):
+        def _plugin_done():
             nonlocal remaining
             with results_lock:
                 remaining -= 1
-                if remaining <= 0:
-
-                    def _fire_all_done():
-                        with self._lock:
-                            try:
-                                self._pending_idle_ids.remove(source_id)
-                            except ValueError as e:
-                                logger.warning(
-                                    f"[search] self._pending_idle_ids.remove(source_id) failed: {e}"
-                                )
-                        _on_all_done()
-                        return False
-
-                    source_id = GLib.idle_add(_fire_all_done)
-                    with self._lock:
-                        self._pending_idle_ids.append(source_id)
+                if remaining == 0:
+                    self._deliver(token, _on_all_done)
 
         def _run(entry: PluginEntry):
             instance = entry.instance
             if not instance or token.is_cancelled:
-                _plugin_done(entry.id)
+                _plugin_done()
                 return
 
             try:
@@ -210,13 +200,9 @@ class SearchPipeline:
             except Exception as e:
                 logger.error(f"[SearchPipeline] Plugin {entry.id} crashed: {e}")
             finally:
-                _plugin_done(entry.id)
+                _plugin_done()
 
-        for entry in searchable:
-            thread = threading.Thread(target=_run, args=(entry,), daemon=True)
-            with self._lock:
-                self._pending_threads.append(thread)
-            thread.start()
+        self._submit(*(partial(_run, entry) for entry in searchable))
 
     def _safe_search(
         self,
