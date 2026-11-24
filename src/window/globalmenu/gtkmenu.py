@@ -143,6 +143,34 @@ def _action_state(state_av) -> tuple[Optional[Any], str]:
             return None, ""
 
 
+def _iter_menu_entries(sections, entry_map):
+    visited_sections = set()
+    seen_submenus = set()
+
+    def walk(entries):
+        for props in entries:
+            if not isinstance(props, dict):
+                continue
+            if ":section" in props:
+                ref = props[":section"]
+                if isinstance(ref, (list, tuple)) and len(ref) == 2:
+                    key = (int(ref[0]), int(ref[1]))
+                    if key not in visited_sections:
+                        visited_sections.add(key)
+                        yield from walk(entry_map.get(key, ()))
+                continue
+            # Some exporters put the same submenu in multiple root sections.
+            # Match the action as well as the label so distinct menus survive.
+            if action := props.get("submenu-action"):
+                identity = (props.get("label", ""), action)
+                if identity in seen_submenus:
+                    continue
+                seen_submenus.add(identity)
+            yield props
+
+    return walk(sections)
+
+
 class GtkMenuClient:
     __slots__ = (
         "_action_cache",
@@ -181,43 +209,13 @@ class GtkMenuClient:
     def get_layout(
         self, parent_id: int = 0, force_refresh: bool = False
     ) -> List[DBusMenuItem]:
-        self._refresh_action_cache()
         if force_refresh or not self._cached_items:
             items = self._fetch_menu(parent_id)
             self._cached_items = items
         return self._cached_items
 
-    def _refresh_action_cache(self):
-        for path in dict.fromkeys([self._action_path, self.object_path]):
-            try:
-                res = self._call(
-                    "org.gtk.Actions",
-                    "DescribeAll",
-                    None,
-                    GLib.VariantType("(a{s(bgav)})"),
-                    path=path,
-                )
-                if not res:
-                    continue
-                data = res.get_child_value(0)
-                cache = {}
-                for i in range(data.n_children()):
-                    pair = data.get_child_value(i)
-                    name = pair.get_child_value(0).get_string()
-                    desc = pair.get_child_value(1)
-                    enabled = desc.get_child_value(0).get_boolean()
-                    param_type = desc.get_child_value(1).get_string()
-                    state, state_type = _action_state(desc.get_child_value(2))
-                    cache[name] = _ActionInfo(
-                        enabled=enabled,
-                        parameter_type=param_type,
-                        state=state,
-                        state_type=state_type,
-                    )
-                self._action_cache = cache
-                return
-            except Exception as e:
-                logger.debug(f"[GtkMenuClient] DescribeAll cache error: {e}")
+    def get_cached_layout(self) -> List[DBusMenuItem]:
+        return self._cached_items
 
     def _describe_action(self, action_name: str) -> Optional[_ActionInfo]:
         cached = self._action_cache.get(action_name)
@@ -288,48 +286,26 @@ class GtkMenuClient:
 
             items: List[DBusMenuItem] = []
 
-            def resolve(sections, visited=None):
-                if visited is None:
-                    visited = set()
-                for props in sections:
-                    if not isinstance(props, dict):
-                        continue
-                    if ":section" in props:
-                        ref = props[":section"]
-                        if isinstance(ref, (list, tuple)) and len(ref) == 2:
-                            key = (int(ref[0]), int(ref[1]))
-                            if key not in visited:
-                                visited.add(key)
-                                child = entry_map.get(key)
-                                if child is not None:
-                                    resolve(child, visited)
-                        continue
-                    if not props.get("label") and not any(
-                        k in props for k in ("action", ":submenu", "submenu")
-                    ):
-                        continue
-                    item = DBusMenuItem(id=hash((menu_id, len(items))))
-                    item.label = props.get("label", "").replace("_", "")
-                    item.enabled = props.get("enabled", True)
-                    item.visible = props.get("visible", True)
-                    sub_ref = props.get(":submenu") or props.get("submenu")
-                    if (
-                        sub_ref
-                        and isinstance(sub_ref, (list, tuple))
-                        and len(sub_ref) == 2
-                    ):
-                        item.has_submenu = True
-                        item.children = self._fetch_menu(
-                            int(sub_ref[0]), _depth + 1, _visited
-                        )
-                    if "action" in props:
-                        item.action_name = props["action"]
-                    if "target" in props:
-                        item.action_target = props["target"]
-                    items.append(item)
-
-            if data:
-                resolve(data[0][2])
+            for props in _iter_menu_entries(data[0][2], entry_map):
+                if not props.get("label") and not any(
+                    k in props for k in ("action", ":submenu", "submenu")
+                ):
+                    continue
+                item = DBusMenuItem(id=hash((menu_id, len(items))))
+                item.label = props.get("label", "").replace("_", "")
+                item.enabled = props.get("enabled", True)
+                item.visible = props.get("visible", True)
+                sub_ref = props.get(":submenu") or props.get("submenu")
+                if sub_ref and isinstance(sub_ref, (list, tuple)) and len(sub_ref) == 2:
+                    item.has_submenu = True
+                    item.children = self._fetch_menu(
+                        int(sub_ref[0]), _depth + 1, _visited
+                    )
+                if "action" in props:
+                    item.action_name = props["action"]
+                if "target" in props:
+                    item.action_target = props["target"]
+                items.append(item)
 
             return items
         except Exception as e:
@@ -472,35 +448,6 @@ class ActionMenuClient:
             )
             return None
 
-    def _refresh_action_cache(self):
-        try:
-            res = self._call(
-                "org.gtk.Actions",
-                "DescribeAll",
-                None,
-                GLib.VariantType("(a{s(bgav)})"),
-            )
-            if not res:
-                return
-            data = res.get_child_value(0)
-            cache = {}
-            for i in range(data.n_children()):
-                pair = data.get_child_value(i)
-                name = pair.get_child_value(0).get_string()
-                desc = pair.get_child_value(1)
-                enabled = desc.get_child_value(0).get_boolean()
-                param_type = desc.get_child_value(1).get_string()
-                state, state_type = _action_state(desc.get_child_value(2))
-                cache[name] = _ActionInfo(
-                    enabled=enabled,
-                    parameter_type=param_type,
-                    state=state,
-                    state_type=state_type,
-                )
-            self._action_cache = cache
-        except Exception as e:
-            logger.debug(f"[ActionMenuClient] DescribeAll cache error: {e}")
-
     def _describe_action(self, action_name: str) -> Optional[_ActionInfo]:
         cached = self._action_cache.get(action_name)
         if cached is not None:
@@ -554,48 +501,26 @@ class ActionMenuClient:
 
             items: List[DBusMenuItem] = []
 
-            def resolve(sections, visited=None):
-                if visited is None:
-                    visited = set()
-                for props in sections:
-                    if not isinstance(props, dict):
-                        continue
-                    if ":section" in props:
-                        ref = props[":section"]
-                        if isinstance(ref, (list, tuple)) and len(ref) == 2:
-                            key = (int(ref[0]), int(ref[1]))
-                            if key not in visited:
-                                visited.add(key)
-                                child = entry_map.get(key)
-                                if child is not None:
-                                    resolve(child, visited)
-                        continue
-                    if not props.get("label") and not any(
-                        k in props for k in ("action", ":submenu", "submenu")
-                    ):
-                        continue
-                    item = DBusMenuItem(id=hash((menu_id, len(items))))
-                    item.label = props.get("label", "").replace("_", "")
-                    item.enabled = props.get("enabled", True)
-                    item.visible = props.get("visible", True)
-                    sub_ref = props.get(":submenu") or props.get("submenu")
-                    if (
-                        sub_ref
-                        and isinstance(sub_ref, (list, tuple))
-                        and len(sub_ref) == 2
-                    ):
-                        item.has_submenu = True
-                        item.children = self._fetch_menu(
-                            int(sub_ref[0]), _depth + 1, _visited
-                        )
-                    if "action" in props:
-                        item.action_name = props["action"]
-                    if "target" in props:
-                        item.action_target = props["target"]
-                    items.append(item)
-
-            if data:
-                resolve(data[0][2])
+            for props in _iter_menu_entries(data[0][2], entry_map):
+                if not props.get("label") and not any(
+                    k in props for k in ("action", ":submenu", "submenu")
+                ):
+                    continue
+                item = DBusMenuItem(id=hash((menu_id, len(items))))
+                item.label = props.get("label", "").replace("_", "")
+                item.enabled = props.get("enabled", True)
+                item.visible = props.get("visible", True)
+                sub_ref = props.get(":submenu") or props.get("submenu")
+                if sub_ref and isinstance(sub_ref, (list, tuple)) and len(sub_ref) == 2:
+                    item.has_submenu = True
+                    item.children = self._fetch_menu(
+                        int(sub_ref[0]), _depth + 1, _visited
+                    )
+                if "action" in props:
+                    item.action_name = props["action"]
+                if "target" in props:
+                    item.action_target = props["target"]
+                items.append(item)
 
             return items
         except Exception as e:
@@ -607,7 +532,8 @@ class ActionMenuClient:
     ) -> List[DBusMenuItem]:
         if parent_id != 0:
             return []
-        self._refresh_action_cache()
+        if self._cached_items and not force_refresh:
+            return self._cached_items
 
         menu_items = self._fetch_menu(0)
         if menu_items:
@@ -654,6 +580,9 @@ class ActionMenuClient:
         except Exception as e:
             logger.error(f"[ActionMenuClient] parse error: {e}")
             return self._cached_items
+
+    def get_cached_layout(self) -> List[DBusMenuItem]:
+        return self._cached_items
 
     def _find_item(
         self, item_id: int, items: Optional[List[DBusMenuItem]] = None

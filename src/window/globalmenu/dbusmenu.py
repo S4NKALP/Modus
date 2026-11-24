@@ -8,6 +8,7 @@ Supports:
 """
 
 import threading
+from copy import copy
 from typing import Callable, Dict, List, Optional, Tuple
 
 from fabric.utils import Any, Gio, GLib, logger
@@ -76,12 +77,10 @@ class DBusMenuClient:
         "_cache",
         "_cache_valid",
         "_fetching",
-        "_hash_cache",
         "_lock",
         "_on_item_activated_cb",
         "_on_items_updated_cb",
         "_on_layout_updated_cb",
-        "_revision",
         "_signal_ids",
         "object_path",
         "service_name",
@@ -93,8 +92,6 @@ class DBusMenuClient:
 
         self._cache: Optional[List[DBusMenuItem]] = None
         self._cache_valid = False
-        self._hash_cache: Optional[str] = None
-        self._revision: int = 0
 
         self._lock = threading.Lock()
         self._fetching = False
@@ -124,7 +121,7 @@ class DBusMenuClient:
 
     def get_layout(self, force_refresh=False):
         with self._lock:
-            if self._cache and self._cache_valid and not force_refresh:
+            if self._cache is not None and self._cache_valid and not force_refresh:
                 return self._cache
             if self._fetching:
                 return self._cache or []
@@ -136,6 +133,10 @@ class DBusMenuClient:
             with self._lock:
                 self._fetching = False
 
+    def get_cached_layout(self) -> List[DBusMenuItem] | None:
+        with self._lock:
+            return self._cache if self._cache_valid else None
+
     def _fetch(self):
         params = GLib.Variant("(iias)", (0, -1, []))
         res = self._call("GetLayout", params)
@@ -144,38 +145,20 @@ class DBusMenuClient:
             return []
 
         try:
-            revision = res.get_child_value(0).get_uint32()
-            self._revision = revision
-
             layout = res.get_child_value(1)
             while layout.is_of_type(GLib.VariantType("v")):
                 layout = layout.get_variant()
 
             parsed = self._parse_dbusmenu(layout).children
 
-            h = self._hash(parsed)
-            if h == self._hash_cache:
-                return self._cache or parsed
-
-            self._hash_cache = h
-            self._cache = parsed
-            self._cache_valid = True
+            with self._lock:
+                self._cache = parsed
+                self._cache_valid = True
             return parsed
 
         except Exception as e:
             logger.error(f"[Menu] parse error: {e}")
             return []
-
-    def _hash(self, items):
-        flat: List[str] = []
-
-        def walk(nodes):
-            for n in nodes:
-                flat.append(f"{n.id}:{n.label}:{n.enabled}")
-                walk(n.children)
-
-        walk(items)
-        return str(hash("".join(flat)))
 
     def _parse_dbusmenu(self, node, _depth: int = 0, _parent_id: int = -1):
         if _depth > 20:
@@ -229,28 +212,6 @@ class DBusMenuClient:
                 if c.is_of_type(GLib.VariantType("v")):
                     c = c.get_variant()
                 item.children.append(self._parse_dbusmenu(c, _depth + 1, item.id))
-
-            if item.has_submenu and not item.children:
-                try:
-                    self.about_to_show(item.id)
-                    child_params = GLib.Variant("(iias)", (item.id, self._revision, []))
-                    child_res = self._call("GetLayout", child_params)
-                    if child_res:
-                        child_layout = child_res.get_child_value(1)
-                        while child_layout.is_of_type(GLib.VariantType("v")):
-                            child_layout = child_layout.get_variant()
-                        children_variant = child_layout.get_child_value(2)
-                        for i in range(children_variant.n_children()):
-                            c = children_variant.get_child_value(i)
-                            if c.is_of_type(GLib.VariantType("v")):
-                                c = c.get_variant()
-                            item.children.append(
-                                self._parse_dbusmenu(c, _depth + 1, item.id)
-                            )
-                except Exception as e:
-                    logger.warning(
-                        f"[dbusmenu] about_to_show/fetch children failed for {item.id}: {e}"
-                    )
 
         except Exception as e:
             logger.warning(
@@ -400,10 +361,9 @@ class DBusMenuClient:
             _connection, _sender, _path, _iface, _signal, params, _user_data=None
         ):
             try:
-                parent_id, revision, properties = params.unpack()
-                self._revision = revision
+                revision, parent_id = params.unpack()
                 if self._on_layout_updated_cb:
-                    self._on_layout_updated_cb(parent_id, revision, properties)
+                    self._on_layout_updated_cb(parent_id, revision)
             except Exception as e:
                 logger.debug(f"[DBusMenuClient] LayoutUpdated handler error: {e}")
 
@@ -411,10 +371,9 @@ class DBusMenuClient:
             _connection, _sender, _path, _iface, _signal, params, _user_data=None
         ):
             try:
-                updated_props, removed_ids = params.unpack()
+                updated_props, removed_props = params.unpack()
                 if self._on_items_updated_cb:
-                    self._on_items_updated_cb(updated_props, removed_ids)
-                self._cache_valid = False
+                    self._on_items_updated_cb(updated_props, removed_props)
             except Exception as e:
                 logger.debug(f"[DBusMenuClient] ItemsPropertiesUpdated error: {e}")
 
@@ -468,11 +427,8 @@ class DBusMenuClient:
                 return True
         return False
 
-    def update_layout(
-        self, parent_id: int, revision: int
-    ) -> Optional[List[DBusMenuItem]]:
-        self._revision = revision
-        params = GLib.Variant("(iias)", (parent_id, revision, []))
+    def update_layout(self, parent_id: int) -> Optional[List[DBusMenuItem]]:
+        params = GLib.Variant("(iias)", (parent_id, -1, []))
         res = self._call("GetLayout", params)
         if not res:
             return None
@@ -483,43 +439,55 @@ class DBusMenuClient:
             parsed = self._parse_dbusmenu(layout).children
             with self._lock:
                 if parent_id == 0:
-                    self._hash_cache = self._hash(parsed)
                     self._cache = parsed
                     self._cache_valid = True
                 elif self._cache is not None:
-                    self._find_and_update_children(self._cache, parent_id, parsed)
-                    self._cache_valid = True
+                    self._cache_valid = self._find_and_update_children(
+                        self._cache, parent_id, parsed
+                    )
             return parsed
         except Exception as e:
             logger.error(f"[Menu] update_layout error: {e}")
             return None
 
     def apply_items_update(
-        self, updated_props: List[Tuple[int, Dict]], removed_ids: List[int]
-    ):
-        if not self._cache:
-            return
-        removed_set = set(removed_ids)
+        self,
+        updated_props: List[Tuple[int, Dict]],
+        removed_props: List[Tuple[int, List[str]]],
+    ) -> Optional[List[DBusMenuItem]]:
+        updates = dict(updated_props)
+        removals = dict(removed_props)
+        defaults = {
+            "label": "",
+            "enabled": True,
+            "visible": True,
+            "type": "standard",
+            "icon-name": "",
+            "children-display": "",
+        }
 
         def walk(items):
             result = []
             for item in items:
-                if item.id in removed_set:
-                    continue
-                for uid, props in updated_props:
-                    if item.id == uid:
-                        if "label" in props:
-                            item.label = str(props["label"]).replace("_", "")
-                        if "enabled" in props:
-                            item.enabled = bool(props["enabled"])
-                        if "visible" in props:
-                            item.visible = bool(props["visible"])
-                        if "type" in props:
-                            item.type = str(props["type"])
-                item.children = walk(item.children)
-                result.append(item)
+                updated = copy(item)
+                props = updates.get(item.id, {})
+                removed = removals.get(item.id, ())
+                for name, default in defaults.items():
+                    if name not in props and name not in removed:
+                        continue
+                    value = props.get(name, default)
+                    if name == "label":
+                        updated.label = str(value).replace("_", "")
+                    elif name == "children-display":
+                        updated.has_submenu = value == "submenu"
+                    else:
+                        setattr(updated, name.replace("-", "_"), value)
+                updated.children = walk(item.children)
+                result.append(updated)
             return result
 
         with self._lock:
+            if self._cache is None:
+                return None
             self._cache = walk(self._cache)
-            self._hash_cache = None
+            return self._cache

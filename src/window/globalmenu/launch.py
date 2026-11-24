@@ -20,7 +20,7 @@ import os
 import re
 from pathlib import Path
 
-from fabric.utils import exec_shell_command_async, logger
+from fabric.utils import Gio, GLib, exec_shell_command_async, logger
 
 from window.globalmenu.detection import executable_gtk_class
 from window.globalmenu.environment import get_compiled_shim
@@ -62,6 +62,33 @@ def launch_command(command_line: str) -> None:
     exec_shell_command_async(
         f"hyprctl dispatch 'hl.dsp.exec_cmd([[uwsm app -- {cleaned}]])'"
     )
+
+
+def launch_electron_xwayland(command_line: str) -> None:
+    """Launch a dock entry with Electron's XWayland backend."""
+    if not command_line:
+        return
+    _, args = GLib.shell_parse_argv(command_line)
+    args = [
+        arg for arg in args if arg not in {"%f", "%F", "%u", "%U", "%i", "%c", "%k"}
+    ]
+    if not args:
+        return
+
+    end_of_options = args.index("--", 1) if "--" in args[1:] else len(args)
+    for index in range(end_of_options - 1, 0, -1):
+        if args[index].startswith("--ozone-platform="):
+            del args[index]
+            end_of_options -= 1
+        elif args[index] == "--ozone-platform":
+            has_value = index + 1 < end_of_options and not args[index + 1].startswith(
+                "-"
+            )
+            size = 2 if has_value else 1
+            del args[index : index + size]
+            end_of_options -= size
+    args.insert(end_of_options, "--ozone-platform=x11")
+    Gio.Subprocess.new(["uwsm", "app", "--", *args], Gio.SubprocessFlags.NONE)
 
 
 def _launch_workdir(app) -> str | None:

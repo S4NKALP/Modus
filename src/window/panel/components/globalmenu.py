@@ -2,6 +2,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import threading
 
 from fabric.hyprland.widgets import HyprlandActiveWindow as ActiveWindow
 from fabric.utils import FormattedString, GLib, exec_shell_command_async, logger
@@ -14,6 +15,7 @@ from shared.window.dropdown import ModusDropdown, dropdown_option
 from utils.app_name_resolver import format_window
 from utils.gtk_utils import setup_cursor_hover
 from utils.roam import modus_service
+from window.globalmenu.dbusmenu import DBusMenuClient
 from window.globalmenu.service import get_global_menu_service
 from window.settings.main import get_settings_window
 
@@ -233,52 +235,61 @@ def _truncate_children(children):
     return truncated
 
 
-def _on_item_select(item, svc, child, click_handler):
-    if getattr(item, "_lazy_loaded", False):
-        return
-    item._lazy_loaded = True
-    try:
-        logger.info(
-            f"[GlobalMenu] load submenu id={child.id} label={getattr(child, 'label', '')}"
-        )
-        svc.about_to_show(child.id)
-        entry, _ = svc._resolve_current_entry()
-        children = None
-        if entry and entry.importer and hasattr(entry.importer, "update_layout"):
-            children = entry.importer.update_layout(
-                child.id, getattr(entry, "revision", 0)
-            )
-        if not children and entry:
-            logger.info(
-                "[GlobalMenu] DBus empty, trying Firefox bookmark SQLite fallback"
-            )
-            children = _get_firefox_bookmarks(entry.pid, child.label)
-            if children:
-                children = _truncate_children(children)
-        if children:
-            logger.info(
-                f"[GlobalMenu] got {len(children)} children for id={child.id}: "
-                f"{[getattr(c, 'label', '?') for c in children[:5]]}"
-            )
-            new_menu = _build_gtk_menu_from_children(children, click_handler, svc)
-            new_menu.show_all()
-            item.set_submenu(new_menu)
-        else:
-            logger.info(f"[GlobalMenu] no children for id={child.id}")
-    except Exception as e:
-        logger.warning(f"[GlobalMenu] submenu load failed: {e}")
-
-
-def _build_gtk_menu_from_children(children, click_handler, svc=None):
+def _create_submenu(child, click_handler, svc):
     menu = Gtk.Menu()
+    opened = False
 
+    def load(_menu):
+        nonlocal opened
+        if opened:
+            return
+        opened = True
+        _populate_menu(menu, child.children, click_handler, svc)
+        if not svc:
+            return
+        importer, pid = svc._resolve_current_importer()
+        if not isinstance(importer, DBusMenuClient):
+            return
+
+        def publish(children):
+            if (
+                children
+                and menu.get_attach_widget() is not None
+                and svc._resolve_current_importer()[0] is importer
+            ):
+                for item in menu.get_children():
+                    item.destroy()
+                _populate_menu(menu, children, click_handler, svc)
+            return GLib.SOURCE_REMOVE
+
+        def fetch():
+            changed = importer.about_to_show(child.id)
+            if child.children and not changed:
+                return
+            children = importer.update_layout(child.id)
+            if not children and not child.children:
+                children = _get_firefox_bookmarks(pid, child.label)
+                if children:
+                    children = _truncate_children(children)
+            if children:
+                GLib.idle_add(publish, children)
+
+        threading.Thread(target=fetch, daemon=True).start()
+
+    menu.connect("show", load)
+    return menu
+
+
+def _populate_menu(menu, children, click_handler, svc):
     for child in children:
         if not getattr(child, "visible", True):
             continue
 
         child_type = getattr(child, "type", "standard")
         if child_type == "separator":
-            menu.append(Gtk.SeparatorMenuItem())
+            separator = Gtk.SeparatorMenuItem()
+            menu.append(separator)
+            separator.show()
             continue
 
         label = getattr(child, "label", "")
@@ -292,12 +303,7 @@ def _build_gtk_menu_from_children(children, click_handler, svc=None):
 
         if has_sub:
             item = Gtk.MenuItem.new_with_label(f"{cleaned}  \u25b8")
-            sub_menu = _build_gtk_menu_from_children(sub_children, click_handler, svc)
-            sub_menu.show_all()
-            item.set_submenu(sub_menu)
-
-            if svc and getattr(child, "id", None) is not None:
-                item.connect("select", _on_item_select, svc, child, click_handler)
+            item.set_submenu(_create_submenu(child, click_handler, svc))
         else:
             item = Gtk.MenuItem.new_with_label(cleaned)
             if not enabled:
@@ -309,9 +315,7 @@ def _build_gtk_menu_from_children(children, click_handler, svc=None):
                 item.connect("activate", click_handler, child.id)
 
         menu.append(item)
-
-    menu.show_all()
-    return menu
+        item.show()
 
 
 # GlobalMenuDropdowns
@@ -348,8 +352,6 @@ class GlobalMenuDropdowns:
         self._active_window_ref.connect(
             "window_activated", self._on_window_label_update
         )
-        self._active_window_ref.do_initialize()
-
         self.all_menu_buttons = [
             self.global_menu_button_title,
         ]
@@ -360,10 +362,20 @@ class GlobalMenuDropdowns:
 
         if self._global_menu_svc:
             self._global_menu_svc.connect("menu-changed", self._on_menu_changed)
+        self._window_close_id = self._active_window_ref.connection.connect(
+            "event::closewindow", self._on_window_closed
+        )
+        self._active_window_ref.do_initialize()
+
+    def _on_window_closed(self, _, event):
+        if self._global_menu_svc and event.data:
+            self._global_menu_svc.forget_window(event.data[0])
 
     def _on_window_label_update(self, _, win_class, win_title):
         label = format_window(win_title, win_class)
         self.global_menu_button_title.set_label(label or "")
+        if self._global_menu_svc:
+            self._global_menu_svc.update_active_window(label, win_class)
 
     def set_imac_button(self, button):
         self._imac_button = button
@@ -389,10 +401,6 @@ class GlobalMenuDropdowns:
         logger.info(f"[GlobalMenu] Active app changed: {value}")
 
         self._set_title_menu(value)
-
-        if self._global_menu_svc:
-            wm_class = getattr(modus_service, "current_active_wm_class", "")
-            self._global_menu_svc.update_active_window(value, wm_class)
 
     def _on_menu_changed(self, _, menu_items: list):
         self._rebuild_dynamic_menus(menu_items)
@@ -455,8 +463,8 @@ class GlobalMenuDropdowns:
                     menu_btn.get_style_context().add_class("global-menu")
                     setup_cursor_hover(menu_btn, "pointer")
 
-                    gtk_menu = _build_gtk_menu_from_children(
-                        children, self._make_click_handler, self._global_menu_svc
+                    gtk_menu = _create_submenu(
+                        item, self._make_click_handler, self._global_menu_svc
                     )
                     menu_btn.set_popup(gtk_menu)
                     menu_btn.show_all()
@@ -472,6 +480,8 @@ class GlobalMenuDropdowns:
             self._menu_box.show_all()
 
     def destroy(self):
+        self._active_window_ref.connection.disconnect(self._window_close_id)
+        self._active_window_ref.disconnect_by_func(self._on_window_label_update)
         try:
             modus_service.disconnect_by_func(self._on_active_app_changed)
         except Exception:

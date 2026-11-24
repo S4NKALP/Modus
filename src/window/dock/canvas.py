@@ -837,7 +837,7 @@ class DockCanvas(Gtk.DrawingArea):
         elif event.button == 2:
             self._unpin_app(item.app_id)
         elif event.button == 3:
-            self.show_menu(item.app_id)
+            self.show_menu(item.app_id, launch_info=item.app_data)
             self.menu.popup_at_pointer(event)
 
     def _handle_instance_click(self, event: Gdk.EventButton, item: DockItem) -> None:
@@ -863,10 +863,18 @@ class DockCanvas(Gtk.DrawingArea):
     def show_menu(
         self,
         app_id: str,
-        client=None,
+        launch_info=None,
         instance_address: Optional[str] = None,
     ) -> None:
         clear_children(self.menu)
+
+        if launch_info:
+            xwayland_item = Gtk.MenuItem(label="Open Electron App in XWayland")
+            xwayland_item.connect(
+                "activate", lambda *_: self._launch_app(launch_info, xwayland=True)
+            )
+            self.menu.add(xwayland_item)
+            self.menu.add(Gtk.SeparatorMenuItem())
 
         if instance_address:
             close_item = Gtk.MenuItem(label="Close")
@@ -994,7 +1002,7 @@ class DockCanvas(Gtk.DrawingArea):
             return app_data.get("name", "") or app_data.get("window_class", "")
         return str(app_data) if app_data else ""
 
-    def _launch_app(self, app_info) -> None:
+    def _launch_app(self, app_info, *, xwayland: bool = False) -> None:
         try:
             command_line = ""
             if hasattr(app_info, "command_line"):
@@ -1012,7 +1020,12 @@ class DockCanvas(Gtk.DrawingArea):
                     command_line = app.command_line
 
             if command_line:
-                launch_app(command_line)
+                if xwayland:
+                    from window.globalmenu.launch import launch_electron_xwayland
+
+                    launch_electron_xwayland(command_line)
+                else:
+                    launch_app(command_line)
             elif hasattr(app_info, "launch"):
                 from window.globalmenu.launch import launch_desktop_app
 

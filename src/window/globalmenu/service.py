@@ -3,6 +3,7 @@
 import re
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Optional, Union
 
@@ -20,20 +21,23 @@ from window.globalmenu.dbusmenu import DBusMenuClient, DBusMenuItem, _get_bus
 from window.globalmenu.environment import setup_global_menu_environment
 from window.globalmenu.gtkmenu import ActionMenuClient, GtkMenuClient
 from window.globalmenu.registrar import Registrar
+from window.globalmenu.xwayland import get_window_menu
 
 _NODE_NAME_RE = re.compile(r'<node name="([^"]+)"')
 
 _DBUS_TIMEOUT_INTROSPECT = 250
 _DBUS_TIMEOUT_PID = 200
 _DBUS_TIMEOUT_FAST = 100
-_PROBE_BUDGET = 2.0
-_PROBE_BUDGET_FRESH = 6.0
+_PROBE_BUDGET = 0.5
+_PROBE_BUDGET_FRESH = 1.0
 _MAX_PROBE_PATHS = 12
 _NO_MENU_TTL = 15.0
 _NO_MENU_FRESH_TTL = 4.0
 _NO_MENU_APP_AGE = 10.0
 
 _MAX_ACTION_MENU_ITEMS = 64
+_MAX_DISCOVERY_WORKERS = 2
+_MAX_WINDOW_IMPORTERS = 32
 
 _DE_NAMESPACES = [
     "xfce",
@@ -94,7 +98,6 @@ class AppServiceInfo:
     wm_class: str = ""
     app_id: str = ""
     importer: Optional[_MenuClient] = None
-    revision: int = 0
     connected_signals: bool = False
     first_seen: float = 0.0
 
@@ -168,20 +171,28 @@ class GlobalMenuService(Service):
         self._current_app: str = ""
         self._current_wm_class: str = ""
         self._current_pid: int = 0
+        self._current_address = ""
+        self._current_importer: _MenuClient | None = None
+        self._focused_importers: OrderedDict[tuple[int, str], _MenuClient] = (
+            OrderedDict()
+        )
 
         self._service_registry: dict[str, AppServiceInfo] = {}
+        self._window_importers: OrderedDict[tuple[str, str], _MenuClient] = (
+            OrderedDict()
+        )
         self._pid_to_service: dict[int, str] = {}
         self._pid_first_seen: dict[int, float] = {}
 
         self._introspection_cache = _IntrospectionCache()
         self._no_menu_until: dict[str, float] = {}
-        self._no_menu_until_app: dict[str, float] = {}
+        self._no_menu_until_app: dict[int, float] = {}
 
-        self._seq_lock = threading.Lock()
         self._extraction_seq = 0
-        self._extracting_in_flight: set[str] = set()
+        self._pending_discovery: tuple[str, int, int, str | None] | None = None
+        self._discovery_workers = 0
+        self._discovering_pids: set[int] = set()
 
-        self._inflight_lock = threading.Lock()
         self._registry_lock = threading.Lock()
         self._state_lock = threading.Lock()
 
@@ -227,17 +238,17 @@ class GlobalMenuService(Service):
             )
             return
 
-        if not name or name.startswith(":") or name == "org.freedesktop.DBus":
+        if not name or name == "org.freedesktop.DBus":
             return
 
-        if new_owner and not old_owner:
+        if old_owner:
+            self._on_service_disappeared(name)
+        if new_owner and not name.startswith(":"):
             threading.Thread(
                 target=self._on_service_appeared,
                 args=(name,),
                 daemon=True,
             ).start()
-        elif not new_owner:
-            self._on_service_disappeared(name)
 
     def _on_service_appeared(self, service_name: str):
         try:
@@ -259,23 +270,37 @@ class GlobalMenuService(Service):
     def _on_service_disappeared(self, service_name: str):
         with self._registry_lock:
             entry = self._service_registry.pop(service_name, None)
-            if entry is None:
-                return
-            if entry.pid:
+            if entry and self._pid_to_service.get(entry.pid) == service_name:
                 self._pid_to_service.pop(entry.pid, None)
-            if isinstance(entry.importer, DBusMenuClient):
+            importers = [
+                self._window_importers.pop(key)
+                for key in tuple(self._window_importers)
+                if key[0] == service_name
+            ]
+            if entry and entry.importer:
+                importers.append(entry.importer)
+            for importer in importers:
+                if not isinstance(importer, DBusMenuClient):
+                    continue
                 try:
-                    entry.importer.disconnect_signals()
+                    importer.disconnect_signals()
                 except Exception as e:
                     logger.warning(
                         f"[service] entry.importer.disconnect_signals() failed: {e}"
                     )
 
-        self._introspection_cache.invalidate(service_name)
+        if entry is not None or importers:
+            self._introspection_cache.invalidate(service_name)
 
         with self._state_lock:
-            if entry.wm_class and entry.wm_class == self._current_wm_class:
-                self._current_menu = None
+            for key, importer in tuple(self._focused_importers.items()):
+                if importer.service_name == service_name:
+                    self._focused_importers.pop(key)
+            if self._current_importer not in importers:
+                return
+            seq = self._extraction_seq
+
+        self._emit_menu_changed([], seq, None)
 
         logger.debug(
             f"[GlobalMenuService] Cleaned up disappeared service: {service_name}"
@@ -284,34 +309,16 @@ class GlobalMenuService(Service):
     def _setup_environment(self):
         setup_global_menu_environment()
 
-    def _uid(self, wm_class: str, pid: int) -> str:
-        return f"{wm_class}:{pid}"
-
-    def _resolve_current_entry(self) -> tuple[Optional[AppServiceInfo], int]:
-        """Return the registry entry and PID for the currently active window."""
+    def _resolve_current_importer(self) -> tuple[_MenuClient | None, int]:
         with self._state_lock:
-            pid = self._current_pid
-        if pid == 0:
-            logger.warning(
-                "[GlobalMenuService] _resolve_current_entry: _current_pid is 0"
-            )
-            return None, 0
-        with self._registry_lock:
-            svc = self._pid_to_service.get(pid)
-            entry = self._service_registry.get(svc) if svc else None
-        if not svc:
-            logger.warning(
-                f"[GlobalMenuService] _resolve_current_entry: no service for pid {pid}"
-            )
-        elif not entry:
-            logger.warning(
-                f"[GlobalMenuService] _resolve_current_entry: no entry for service '{svc}' (pid {pid})"
-            )
-        elif not entry.importer:
-            logger.warning(
-                f"[GlobalMenuService] _resolve_current_entry: importer is None for '{svc}' (pid {pid})"
-            )
-        return entry, pid
+            return self._current_importer, self._current_pid
+
+    def forget_window(self, address: str):
+        address = address.removeprefix("0x")
+        with self._state_lock:
+            for key in tuple(self._focused_importers):
+                if key[1].removeprefix("0x") == address:
+                    self._focused_importers.pop(key)
 
     def _register_new_service(
         self, service_name: str, pid: int, executable: str = ""
@@ -327,192 +334,186 @@ class GlobalMenuService(Service):
                 first_seen=time.monotonic(),
             )
             if pid:
-                self._pid_to_service[pid] = service_name
+                self._pid_to_service.setdefault(pid, service_name)
 
     def update_active_window(self, app_name: str, wm_class: str):
-        target_pid = 0
-        try:
-            data = get_active_window()
-            target_pid = data.get("pid", 0) if data else 0
-        except Exception as e:
-            logger.warning(f"[service] get_active_window() failed: {e}")
+        data = get_active_window()
+        target_pid = data.get("pid", 0)
+        address = data.get("address", "")
+        xwayland_address = address if data.get("xwayland") else None
+        wm_class = data.get("class", wm_class)
 
         with self._state_lock:
-            same_class = wm_class == self._current_wm_class
-            same_pid = target_pid != 0 and target_pid == self._current_pid
+            if (target_pid, address, wm_class) == (
+                self._current_pid,
+                self._current_address,
+                self._current_wm_class,
+            ):
+                return
 
-        if target_pid:
-            with self._state_lock:
+            if target_pid:
                 self._pid_first_seen.setdefault(target_pid, time.monotonic())
-
-        if same_class and same_pid:
-            with self._state_lock:
-                current_menu = self._current_menu
-            if current_menu:
-                self.menu_changed(current_menu)
-            return
-
-        logger.info(
-            f"[GlobalMenuService] Active window changed: {app_name} ({wm_class}) pid={target_pid}"
-        )
-
-        with self._state_lock:
             self._current_app = app_name
             self._current_wm_class = wm_class
             self._current_pid = target_pid
-
-        with self._seq_lock:
+            self._current_address = address
+            self._current_menu = None
+            self._current_importer = None
             self._extraction_seq += 1
             seq = self._extraction_seq
+            self._pending_discovery = None
+            key = (target_pid, address)
+            importer = self._focused_importers.get(key)
 
         self.active_app_changed(app_name, wm_class)
-
-        with self._registry_lock:
-            svc_name = self._pid_to_service.get(target_pid) if target_pid else None
-            registered_entry = (
-                self._service_registry.get(svc_name) if svc_name else None
-            )
-
-        if registered_entry and registered_entry.importer:
-            cached_menu = getattr(registered_entry.importer, "_cached_items", None)
-            if cached_menu is not None and len(cached_menu) > 0:
-                with self._state_lock:
-                    self._current_menu = cached_menu
-                logger.info(f"[GlobalMenuService] Registry cache hit for '{wm_class}'")
-                self.menu_changed(cached_menu)
+        if importer is None and target_pid and xwayland_address is None:
+            importer = self._find_registry(wm_class, target_pid)
+        cached_menu = importer.get_cached_layout() if importer else None
+        if cached_menu:
+            self._emit_menu_changed(cached_menu, seq, importer)
+            if xwayland_address is None:
                 return
-            thread = threading.Thread(
-                target=self._extract_from_importer,
-                args=(wm_class, seq, registered_entry.importer, ""),
-                daemon=True,
-            )
-            thread.start()
+        else:
+            self.menu_changed([])
+
+        if not target_pid:
             return
 
         with self._state_lock:
-            self._current_menu = None
-        self.menu_changed([])
+            self._pending_discovery = (wm_class, target_pid, seq, xwayland_address)
+            if self._discovery_workers < _MAX_DISCOVERY_WORKERS:
+                self._discovery_workers += 1
+                threading.Thread(target=self._run_discovery, daemon=True).start()
 
-        inflight_key = self._uid(wm_class, target_pid)
-        with self._inflight_lock:
-            if inflight_key in self._extracting_in_flight:
-                logger.debug(
-                    f"[GlobalMenuService] Extraction in-flight for '{inflight_key}' — skipping"
+    def _run_discovery(self):
+        while True:
+            with self._state_lock:
+                request = self._pending_discovery
+                if request is None or request[1] in self._discovering_pids:
+                    self._discovery_workers -= 1
+                    return
+                wm_class, target_pid, seq, xwayland_address = request
+                self._pending_discovery = None
+                self._discovering_pids.add(target_pid)
+
+            try:
+                importer = (
+                    self._find_xwayland_menu(target_pid, xwayland_address)
+                    if xwayland_address
+                    else None
                 )
-                return
-            self._extracting_in_flight.add(inflight_key)
+                if importer is None:
+                    importer = self._discover_dbus_client(wm_class, target_pid)
+                items = importer.get_layout() if importer else []
+                idle_add(self._emit_menu_changed, items or [], seq, importer, True)
+            except Exception:
+                logger.exception(
+                    f"[GlobalMenuService] Discovery failed for '{wm_class}'"
+                )
+            finally:
+                with self._state_lock:
+                    self._discovering_pids.discard(target_pid)
 
-        logger.info(
-            f"[GlobalMenuService] Starting extraction for '{wm_class}' pid={target_pid}"
-        )
-        thread = threading.Thread(
-            target=self._extract_menu,
-            args=(wm_class, seq, target_pid, inflight_key),
-            daemon=True,
-        )
-        thread.start()
+    def _find_xwayland_menu(self, pid: int, address: str) -> _MenuClient | None:
+        metadata = get_window_menu(pid)
+        if metadata is None or get_active_window().get("address") != address:
+            return None
+
+        window_id, endpoint = metadata
+        registration = Registrar.get_instance().get_menu_for_window(window_id)
+        candidates = [endpoint] if endpoint else []
+        if registration:
+            candidates.append((registration.bus_name, registration.object_path))
+
+        for service, path in dict.fromkeys(candidates):
+            # Resolve well-known names once so a cached importer cannot follow
+            # a name that is subsequently taken over by another process.
+            if not service.startswith(":"):
+                service = self._resolve_unique_name(service)
+                if not service or not service.startswith(":"):
+                    continue
+            key = (service, path)
+            with self._registry_lock:
+                cached = self._window_importers.get(key)
+                if cached is not None:
+                    self._window_importers.move_to_end(key)
+                    return cached
+
+            for client_type in (DBusMenuClient, GtkMenuClient):
+                importer = client_type(service, path)
+                if not importer.get_layout():
+                    continue
+                with self._registry_lock:
+                    cached = self._window_importers.get(key)
+                    if cached is not None:
+                        return cached
+                    self._window_importers[key] = importer
+                    self._connect_importer_signals(
+                        AppServiceInfo(service_name=service, importer=importer)
+                    )
+                    if len(self._window_importers) > _MAX_WINDOW_IMPORTERS:
+                        _, evicted = self._window_importers.popitem(last=False)
+                        with self._state_lock:
+                            for key, cached in tuple(self._focused_importers.items()):
+                                if cached is evicted:
+                                    self._focused_importers.pop(key)
+                        if isinstance(evicted, DBusMenuClient):
+                            evicted.disconnect_signals()
+                return importer
+        return None
 
     def _connect_importer_signals(self, entry: AppServiceInfo):
         if entry.connected_signals or not isinstance(entry.importer, DBusMenuClient):
             return
 
-        svc_name = entry.service_name
+        importer = entry.importer
 
-        def on_layout_updated(parent_id, revision, _properties):
+        def on_layout_updated(parent_id, _revision):
             threading.Thread(
                 target=self._handle_layout_updated,
-                args=(svc_name, parent_id, revision),
+                args=(importer, parent_id),
                 daemon=True,
             ).start()
 
-        def on_items_updated(updated_props, removed_ids):
-            threading.Thread(
-                target=self._handle_items_updated,
-                args=(svc_name, updated_props, removed_ids),
-                daemon=True,
-            ).start()
+        def on_items_updated(updated_props, removed_props):
+            self._handle_items_updated(importer, updated_props, removed_props)
 
-        entry.importer.connect_signals(
+        importer.connect_signals(
             on_layout_updated=on_layout_updated,
             on_items_updated=on_items_updated,
-            on_item_activated=lambda item_id, _ts: logger.debug(
-                f"[GlobalMenuService] Item activated: {item_id}"
-            ),
         )
         entry.connected_signals = True
-        logger.debug(f"[GlobalMenuService] Connected signals for {entry.service_name}")
 
-    def _handle_layout_updated(self, svc_name: str, parent_id: int, revision: int):
-        with self._registry_lock:
-            entry = self._service_registry.get(svc_name)
-            if not entry or not entry.importer:
-                return
-            entry.revision = revision
-        subtree = entry.importer.update_layout(parent_id, revision)
-        if subtree is None:
-            return
-        with self._state_lock:
-            if entry.wm_class == self._current_wm_class:
-                full_menu = entry.importer.get_layout()
-                if full_menu is not None:
-                    self._current_menu = full_menu
-                elif parent_id == 0:
-                    self._current_menu = subtree
-                with self._state_lock:
-                    current_wm_class = self._current_wm_class
-                idle_add(
-                    self._emit_menu_changed,
-                    self._current_menu or subtree,
-                    current_wm_class,
-                )
+    def _handle_layout_updated(self, importer: DBusMenuClient, parent_id: int):
+        if importer.update_layout(parent_id) is not None:
+            if importer.get_cached_layout() is None:
+                importer.get_layout()
+            self._publish_importer_update(importer)
 
     def _handle_items_updated(
         self,
-        svc_name: str,
+        importer: DBusMenuClient,
         updated_props: list[tuple[int, dict]],
-        removed_ids: list[int],
+        removed_props: list[tuple[int, list[str]]],
     ):
-        with self._registry_lock:
-            entry = self._service_registry.get(svc_name)
-            if (
-                not entry
-                or not entry.importer
-                or not isinstance(entry.importer, DBusMenuClient)
-            ):
-                return
-        entry.importer.apply_items_update(updated_props, removed_ids)
+        if importer.apply_items_update(updated_props, removed_props) is not None:
+            self._publish_importer_update(importer)
+
+    def _publish_importer_update(self, importer: DBusMenuClient):
         with self._state_lock:
-            if entry.wm_class == self._current_wm_class:
-                self._current_menu = entry.importer.get_layout()
+            if importer is not self._current_importer:
+                return
+            seq = self._extraction_seq
+        idle_add(self._emit_importer_update, importer, seq)
 
-    def _extract_from_importer(
-        self,
-        wm_class: str,
-        seq: int,
-        client: _MenuClient,
-        inflight_key: str,
-    ):
-        try:
-            with self._seq_lock:
-                if seq != self._extraction_seq:
-                    return
-
-            items = client.get_layout() or []
-
-            with self._state_lock:
-                if wm_class != self._current_wm_class:
-                    return
-                self._current_menu = items
-
-            idle_add(self._emit_menu_changed, items, wm_class)
-        except Exception as e:
-            logger.error(
-                f"[GlobalMenuService] Error extracting from importer for '{wm_class}': {e}"
-            )
-        finally:
-            if inflight_key:
-                with self._inflight_lock:
-                    self._extracting_in_flight.discard(inflight_key)
+    def _emit_importer_update(self, importer: DBusMenuClient, seq: int):
+        with self._state_lock:
+            if importer is not self._current_importer or seq != self._extraction_seq:
+                return False
+        items = importer.get_cached_layout()
+        if items is not None:
+            self._emit_menu_changed(items, seq, importer)
+        return False
 
     def _scan_initial_services(self):
         try:
@@ -525,7 +526,7 @@ class GlobalMenuService(Service):
                 None,
                 GLib.VariantType("(as)"),
                 Gio.DBusCallFlags.NONE,
-                -1,
+                _DBUS_TIMEOUT_PID,
                 None,
             )
             if not res:
@@ -546,30 +547,28 @@ class GlobalMenuService(Service):
             logger.debug(f"[GlobalMenuService] Initial scan error: {e}")
 
     def _discover_dbus_client(
-        self, wm_class: str, target_pid: int = 0, fast_only: bool = False
+        self, wm_class: str, target_pid: int
     ) -> Optional[_MenuClient]:
         try:
-            if target_pid <= 0:
-                data = get_active_window()
-                if not data:
-                    return None
-                target_pid = data.get("pid", 0)
-            if target_pid <= 0:
-                return None
-
-            strategies = [
+            strategies = (
                 self._find_registry,
                 self._find_registrar,
-                lambda w, p: self._find_fallback_scan(w, p, fast_only=fast_only),
-            ]
+                self._find_fallback_scan,
+            )
 
             for strategy in strategies:
+                if not self._is_focused_pid(target_pid):
+                    return None
                 result = strategy(wm_class, target_pid)
                 if result is not None:
                     return result
         except Exception as e:
             logger.debug(f"[GlobalMenuService] Discovery failed: {e}")
         return None
+
+    def _is_focused_pid(self, pid: int) -> bool:
+        with self._state_lock:
+            return pid == self._current_pid
 
     def _find_registry(self, wm_class: str, target_pid: int) -> Optional[_MenuClient]:
         with self._registry_lock:
@@ -585,6 +584,8 @@ class GlobalMenuService(Service):
         registrar = Registrar.get_instance()
         registered = registrar.get_all_registrations()
         for window_id, reg in registered.items():
+            if not self._is_focused_pid(target_pid):
+                return None
             service, path = reg.bus_name, reg.object_path
             try:
                 pid = _dbus_get_pid(bus, service, _DBUS_TIMEOUT_FAST)
@@ -609,11 +610,11 @@ class GlobalMenuService(Service):
         return None
 
     def _find_fallback_scan(
-        self, wm_class: str, target_pid: int, fast_only: bool = False
+        self, wm_class: str, target_pid: int
     ) -> Optional[_MenuClient]:
         # An app that has been up for a while and showed no menu on a recent
         # scan is not going to grow one — skip it to keep re-focus instant.
-        if wm_class and time.monotonic() < self._no_menu_until_app.get(wm_class, 0):
+        if time.monotonic() < self._no_menu_until_app.get(target_pid, 0):
             return None
         bus = _get_bus()
         try:
@@ -625,7 +626,7 @@ class GlobalMenuService(Service):
                 None,
                 GLib.VariantType("(as)"),
                 Gio.DBusCallFlags.NONE,
-                -1,
+                _DBUS_TIMEOUT_PID,
                 None,
             )
             if not res:
@@ -643,12 +644,11 @@ class GlobalMenuService(Service):
             if n != "org.freedesktop.DBus" and not n.startswith("org.freedesktop.DBus")
         ]
 
-        # Cheap pass: find every service owned by the app and check the AppMenu
-        # registrar (fast).  A single app usually owns several names (unique
-        # :1.x names plus well-known ones), so this is collected first and the
-        # expensive probe below runs only once per app.
+        # Collect candidate connections before probing their object trees.
         matched: list[tuple[str, int]] = []
         for svc in services:
+            if not self._is_focused_pid(target_pid):
+                return None
             try:
                 pid = _dbus_get_pid(bus, svc, _DBUS_TIMEOUT_PID)
             except Exception:
@@ -656,29 +656,34 @@ class GlobalMenuService(Service):
             if not (pid == target_pid or self._is_same_app(pid, target_pid)):
                 continue
 
-            registrar = Registrar.get_instance()
-            reg_entry = registrar.get_menu_for_bus_name(svc)
-            if reg_entry:
-                logger.info(
-                    f"[GlobalMenuService] Found Registrar path {reg_entry.object_path} for {svc}"
-                )
-                client = DBusMenuClient(reg_entry.bus_name, reg_entry.object_path)
-                if client.get_layout():
-                    self._cache_discovery(
-                        svc, reg_entry.object_path, pid, wm_class, client
-                    )
-                    return client
-                gtk_client = GtkMenuClient(reg_entry.bus_name, reg_entry.object_path)
-                if gtk_client.get_layout():
-                    self._cache_discovery(
-                        svc, reg_entry.object_path, pid, wm_class, gtk_client
-                    )
-                    return gtk_client
-
             matched.append((svc, pid))
 
         if not matched:
             return None
+
+        # Walk exported objects on the focused process before guessing paths.
+        # Apps such as LibreOffice export on unique names and use dynamic paths.
+        deadline = time.monotonic() + 1.0
+        for svc, pid in matched:
+            if pid != target_pid or time.monotonic() >= deadline:
+                continue
+            paths = self._dfs_find_interface(
+                svc,
+                ("com.canonical.dbusmenu", "org.gtk.Menus"),
+                target_pid=target_pid,
+                deadline=deadline,
+            )
+            for path in paths:
+                if not self._is_focused_pid(target_pid):
+                    return None
+                xml = self._introspection_cache.get(svc, path, bus, _DBUS_TIMEOUT_FAST)
+                client_type = (
+                    DBusMenuClient if "com.canonical.dbusmenu" in xml else GtkMenuClient
+                )
+                client = client_type(svc, path)
+                if client.get_layout():
+                    self._cache_discovery(svc, path, pid, wm_class, client)
+                    return client
 
         # Fast path: GTK apps export their menubar under a predictable object
         # root derived from the bus name or the window class (e.g.
@@ -753,37 +758,51 @@ class GlobalMenuService(Service):
         if client:
             return client
 
-        if fast_only:
-            return None
-
-        # Full crawl: per matched service, walk the predictable paths plus a
-        # bounded DFS, using the persistent introspection cache.  Unique names
-        # (:1.x) are skipped: a pid can own several, some stale/never-answered,
-        # and menus are exported under well-known names.
-        for svc, pid in matched:
-            if svc.startswith(":"):
-                continue
+        deadline = time.monotonic() + 2.0
+        # Prefer well-known names, while also checking apps that export only
+        # on a unique D-Bus connection.
+        for svc, pid in sorted(
+            matched,
+            key=lambda match: (match[1] != target_pid, match[0].startswith(":")),
+        ):
+            if not self._is_focused_pid(target_pid):
+                return None
+            if time.monotonic() >= deadline:
+                break
             try:
                 _safe_cls = re.sub(r"[^A-Za-z0-9_]", "", wm_class) if wm_class else ""
                 _safe_cap = _safe_cls.capitalize() if _safe_cls else ""
 
                 dynamic_bases = self._build_dynamic_bases(svc, _safe_cls, _safe_cap)
                 fallback_paths, _seen_fallback = self._introspect_paths(
-                    bus, svc, dynamic_bases
+                    bus, svc, dynamic_bases, deadline
                 )
 
-                for path in fallback_paths:
+                dbus_paths = self._dfs_find_interface(
+                    svc,
+                    "com.canonical.dbusmenu",
+                    target_pid=target_pid,
+                    deadline=deadline,
+                )
+                for path in dict.fromkeys([*fallback_paths, *dbus_paths]):
+                    if time.monotonic() >= deadline:
+                        break
+                    if not self._is_focused_pid(target_pid):
+                        return None
                     xml = self._introspection_cache.get(
                         svc, path, bus, _DBUS_TIMEOUT_INTROSPECT
                     )
                     if "com.canonical.dbusmenu" in xml:
                         logger.info(f"[GlobalMenuService] DBusMenu found: {svc} {path}")
                         client = DBusMenuClient(svc, path)
-                        self._cache_discovery(svc, path, pid, wm_class, client)
-                        return client
+                        if client.get_layout():
+                            self._cache_discovery(svc, path, pid, wm_class, client)
+                            return client
 
                 gtk_candidates = []
                 for path in fallback_paths:
+                    if time.monotonic() >= deadline:
+                        break
                     xml = self._introspection_cache.get(
                         svc, path, bus, _DBUS_TIMEOUT_INTROSPECT
                     )
@@ -791,20 +810,19 @@ class GlobalMenuService(Service):
                         gtk_candidates.append((svc, path))
 
                 existing_gtk_paths = {p for _, p in gtk_candidates}
-                for dfs_path in self._dfs_find_interface(svc, "org.gtk.Menus"):
+                for dfs_path in self._dfs_find_interface(
+                    svc, "org.gtk.Menus", target_pid=target_pid, deadline=deadline
+                ):
                     if dfs_path not in existing_gtk_paths:
                         gtk_candidates.append((svc, dfs_path))
                         existing_gtk_paths.add(dfs_path)
 
                 for gsvc, gpath in gtk_candidates:
+                    if time.monotonic() >= deadline:
+                        break
                     try:
                         test_client = GtkMenuClient(gsvc, gpath)
                         test_items = test_client.get_layout()
-                        if not test_items:
-                            for _ in range(4):
-                                time.sleep(0.05)
-                                if test_items := test_client.get_layout():
-                                    break
                         if test_items:
                             logger.info(
                                 f"[GlobalMenuService] GTK menu found: {gsvc} {gpath} ({len(test_items)} items)"
@@ -822,10 +840,14 @@ class GlobalMenuService(Service):
                     svc, _safe_cls, _safe_cap
                 )
                 action_candidates.extend(
-                    self._dfs_find_interface(svc, "org.gtk.Actions")
+                    self._dfs_find_interface(
+                        svc, "org.gtk.Actions", target_pid=target_pid, deadline=deadline
+                    )
                 )
 
                 for act_base in action_candidates:
+                    if time.monotonic() >= deadline:
+                        break
                     xml = self._introspection_cache.get(
                         svc, act_base, bus, _DBUS_TIMEOUT_FAST
                     )
@@ -852,9 +874,8 @@ class GlobalMenuService(Service):
         # not re-probe: a no-menu app has no reason to grow one.  Established
         # apps get a long skip, freshly-launched ones a short one — their
         # menubar may still be exporting.
-        if wm_class:
-            ttl = _NO_MENU_TTL if app_age >= _NO_MENU_APP_AGE else _NO_MENU_FRESH_TTL
-            self._no_menu_until_app[wm_class] = time.monotonic() + ttl
+        ttl = _NO_MENU_TTL if app_age >= _NO_MENU_APP_AGE else _NO_MENU_FRESH_TTL
+        self._no_menu_until_app[target_pid] = time.monotonic() + ttl
         return None
 
     def _build_action_candidates(
@@ -914,13 +935,15 @@ class GlobalMenuService(Service):
                             static_paths.append(p)
         return static_paths
 
-    def _introspect_paths(self, bus, svc: str, bases: list) -> tuple[list, set]:
+    def _introspect_paths(
+        self, bus, svc: str, bases: list, deadline: float
+    ) -> tuple[list, set]:
         fallback_paths = list(bases)
         seen_fallback = set(fallback_paths)
 
         def _add_paths(parent_path, xml_str):
             for child in _NODE_NAME_RE.findall(xml_str):
-                child_path = f"{parent_path}/{child}"
+                child_path = f"{parent_path.rstrip('/')}/{child}"
                 if (
                     GLib.Variant.is_object_path(child_path)
                     and child_path not in seen_fallback
@@ -930,12 +953,16 @@ class GlobalMenuService(Service):
                     yield child_path
 
         for base in bases:
+            if time.monotonic() >= deadline:
+                break
             if not GLib.Variant.is_object_path(base):
                 continue
             xml_text = self._introspection_cache.get(
                 svc, base, bus, _DBUS_TIMEOUT_INTROSPECT
             )
             for child_path in _add_paths(base, xml_text):
+                if time.monotonic() >= deadline:
+                    break
                 cxml_text = self._introspection_cache.get(
                     svc, child_path, bus, _DBUS_TIMEOUT_FAST
                 )
@@ -976,6 +1003,8 @@ class GlobalMenuService(Service):
             candidates: dict[str, str] = {}
             any_timeout = False
             while stack and len(seen) < _MAX_PROBE_PATHS:
+                if not self._is_focused_pid(pid):
+                    return None
                 path = stack.pop()
                 if path in seen:
                     continue
@@ -1060,33 +1089,43 @@ class GlobalMenuService(Service):
                     first_seen=time.monotonic(),
                 )
                 self._service_registry[service] = entry
-                if pid:
-                    self._pid_to_service[pid] = service
             else:
                 entry = self._service_registry[service]
+                if (
+                    isinstance(entry.importer, DBusMenuClient)
+                    and entry.connected_signals
+                ):
+                    entry.importer.disconnect_signals()
+                entry.connected_signals = False
                 entry.importer = client
                 entry.object_path = path
                 entry.wm_class = wm_class
                 if pid and not entry.pid:
                     entry.pid = pid
-                    self._pid_to_service[pid] = service
 
+            if entry.pid:
+                self._pid_to_service[entry.pid] = service
             self._connect_importer_signals(entry)
 
     def _dfs_find_interface(
         self,
         service: str,
-        interface: str,
+        interface: str | tuple[str, ...],
         path: str = "/",
         _depth: int = 0,
         _visited: Optional[set] = None,
         _node_count: Optional[list[int]] = None,
+        *,
+        target_pid: int | None = None,
+        deadline: float | None = None,
     ) -> list[str]:
         if _node_count is None:
             _node_count = [0]
         if (
             _depth > 6
             or _node_count[0] > 100
+            or (deadline is not None and time.monotonic() >= deadline)
+            or (target_pid is not None and not self._is_focused_pid(target_pid))
             or (_visited is not None and path in _visited)
         ):
             return []
@@ -1102,7 +1141,8 @@ class GlobalMenuService(Service):
             if not xml:
                 return results
 
-            if f'interface name="{interface}"' in xml:
+            interfaces = (interface,) if isinstance(interface, str) else interface
+            if any(f'interface name="{name}"' in xml for name in interfaces):
                 results.append(path)
 
             for child in _NODE_NAME_RE.findall(xml):
@@ -1119,6 +1159,8 @@ class GlobalMenuService(Service):
                         _depth + 1,
                         _visited,
                         _node_count,
+                        target_pid=target_pid,
+                        deadline=deadline,
                     )
                 )
         except Exception as e:
@@ -1157,68 +1199,50 @@ class GlobalMenuService(Service):
             )
         return False
 
-    def _extract_menu(
-        self, wm_class: str, seq: int, target_pid: int = 0, inflight_key: str = ""
+    def _emit_menu_changed(
+        self,
+        items: list[DBusMenuItem],
+        seq: int,
+        importer: _MenuClient | None,
+        skip_unchanged: bool = False,
     ):
-        try:
-            client = self._discover_dbus_client(wm_class, target_pid, fast_only=True)
-            items = client.get_layout() if client else []
-
-            if not items:
-                client = self._discover_dbus_client(wm_class, target_pid)
-                items = client.get_layout() if client else []
-
-            if items:
-                logger.info(
-                    f"[GlobalMenuService] Found menu for '{wm_class}': {len(items)} items"
-                )
-            else:
-                logger.info(f"[GlobalMenuService] No DBus menu found for '{wm_class}'")
-
-            with self._state_lock:
-                if wm_class != self._current_wm_class:
-                    return
-                self._current_menu = items
-
-            idle_add(self._emit_menu_changed, items, wm_class)
-
-        except Exception as e:
-            logger.error(
-                f"[GlobalMenuService] Error extracting menu for '{wm_class}': {e}"
-            )
-        finally:
-            if inflight_key:
-                with self._inflight_lock:
-                    self._extracting_in_flight.discard(inflight_key)
-
-    def _emit_menu_changed(self, items: list[DBusMenuItem], wm_class: str = ""):
         with self._state_lock:
-            if wm_class and wm_class != self._current_wm_class:
+            if seq != self._extraction_seq:
+                return False
+            key = (self._current_pid, self._current_address)
+            if self._current_address:
+                if items and importer:
+                    self._focused_importers[key] = importer
+                    self._focused_importers.move_to_end(key)
+                    if len(self._focused_importers) > _MAX_WINDOW_IMPORTERS:
+                        self._focused_importers.popitem(last=False)
+                else:
+                    self._focused_importers.pop(key, None)
+            if (
+                skip_unchanged
+                and items is self._current_menu
+                and importer is self._current_importer
+            ):
                 return False
             self._current_menu = items
+            self._current_importer = importer
         self.menu_changed(items)
         return False
 
     def click_item(self, item_id: int) -> bool:
-        entry, pid = self._resolve_current_entry()
-        if entry and entry.importer:
-            logger.debug(
-                f"[GlobalMenuService] click_item: item_id={item_id}, "
-                f"service={entry.service_name}, importer={type(entry.importer).__name__}"
-            )
-            entry.importer.click_item(item_id, pid=pid)
-            return True
-        logger.warning(
-            f"[GlobalMenuService] click_item FAILED: item_id={item_id}, entry={entry}, pid={pid}"
-        )
-        return False
+        importer, pid = self._resolve_current_importer()
+        if importer is None:
+            return False
+        importer.click_item(item_id, pid=pid)
+        return True
 
     def get_current_dbusmenu_info(self) -> tuple[Optional[str], Optional[str]]:
-        """Return (unique_bus_name, object_path) for the current app if it has a DBusMenu server."""
-        entry, _pid = self._resolve_current_entry()
-        if entry and entry.importer and isinstance(entry.importer, DBusMenuClient):
-            unique_name = self._resolve_unique_name(entry.importer.service_name)
-            return unique_name, entry.importer.object_path
+        """Return the unique bus name and object path of the active DBusMenu."""
+        importer, _ = self._resolve_current_importer()
+        if isinstance(importer, DBusMenuClient):
+            return self._resolve_unique_name(
+                importer.service_name
+            ), importer.object_path
         return None, None
 
     def _resolve_unique_name(self, well_known_name: str) -> Optional[str]:
@@ -1242,19 +1266,20 @@ class GlobalMenuService(Service):
             return well_known_name
 
     def about_to_show(self, item_id: int) -> bool:
-        entry, _pid = self._resolve_current_entry()
-        if entry and entry.importer:
-            return entry.importer.about_to_show(item_id)
-        return False
+        importer, _ = self._resolve_current_importer()
+        return importer.about_to_show(item_id) if importer else False
 
     def refresh_menu_sync(self) -> list[DBusMenuItem]:
-        entry, pid = self._resolve_current_entry()
-        if not (entry and entry.importer):
-            return []
-        items = entry.importer.get_layout(force_refresh=True)
         with self._state_lock:
-            if pid == self._current_pid:
-                self._current_menu = items
+            importer = self._current_importer
+            seq = self._extraction_seq
+        if importer is None:
+            return []
+        items = importer.get_layout(force_refresh=True)
+        with self._state_lock:
+            if seq != self._extraction_seq or importer is not self._current_importer:
+                return []
+            self._current_menu = items
         return items
 
 

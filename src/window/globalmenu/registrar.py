@@ -82,7 +82,7 @@ class Registrar:
                 None,
                 None,
             )
-            Gio.bus_own_name_on_connection(
+            self._bus_owner_id = Gio.bus_own_name_on_connection(
                 bus,
                 "com.canonical.AppMenu.Registrar",
                 Gio.BusNameOwnerFlags.NONE,
@@ -96,6 +96,9 @@ class Registrar:
 
     def stop(self):
         """Release the bus name and unregister the object."""
+        if self._bus_owner_id is not None:
+            Gio.bus_unown_name(self._bus_owner_id)
+            self._bus_owner_id = None
         if self._connection and self._registration_id is not None:
             try:
                 self._connection.unregister_object(self._registration_id)
@@ -173,7 +176,7 @@ class Registrar:
 
             elif method_name == "GetMenus":
                 menus = [
-                    (0, reg.bus_name, reg.object_path)
+                    (reg.window_id, reg.bus_name, reg.object_path)
                     for reg in self._registrations.values()
                 ]
                 invocation.return_value(GLib.Variant("(a(uso))", (menus,)))
