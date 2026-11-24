@@ -53,6 +53,7 @@ from .items import DockHitTest, DockItem, DockModel
 from .layout import DockLayout
 
 _PIXBUF_CACHE_MAX = 64
+_CLIENT_SNAPSHOT_MAX_AGE = 0.2
 
 # Terminal/interpreter executables whose name alone should not force a match
 # against unrelated desktop apps during dock item resolution.
@@ -75,7 +76,8 @@ class DockCanvas(Gtk.DrawingArea):
         self._mouse_inside: bool = False
         self._needs_redraw: bool = True
 
-        self._focused_address: str = ""
+        self._focused_address: str | None = None
+        self._clients_snapshot: tuple[float, list] | None = None
         self._dock_update_timer: Optional[int] = None
         self._pending_title_addresses: set = set()
         self._title_update_timer: Optional[int] = None
@@ -241,8 +243,8 @@ class DockCanvas(Gtk.DrawingArea):
             old_scales[key] = item.current_scale
 
         try:
-            clients = self._get_clients()
-            if not self._focused_address:
+            clients = self.get_client_snapshot()
+            if self._focused_address is None:
                 # Only the first rebuild needs an explicit focused-window query;
                 # subsequent focus is tracked by the activewindow event handler.
                 focused = self._get_focused_window()
@@ -430,13 +432,13 @@ class DockCanvas(Gtk.DrawingArea):
         ]
         for event in events:
             handler_id = self._hyprland_connection.connect(
-                event, lambda *_: self.debounced_update_dock_apps()
+                event, self._on_client_list_changed
             )
             self._hyprland_event_handlers.append(handler_id)
 
         self._hyprland_event_handlers.append(
             self._hyprland_connection.connect(
-                "event::activewindow", self._on_active_window_changed
+                "event::activewindowv2", self._on_active_window_changed
             )
         )
 
@@ -452,11 +454,15 @@ class DockCanvas(Gtk.DrawingArea):
 
         GLib.idle_add(self._rebuild_model)
 
+    def _on_client_list_changed(self, *_):
+        self.invalidate_clients()
+        self.debounced_update_dock_apps()
+
     def _on_modus_workspace_changed(self, service, value) -> None:
         try:
-            clients = self._get_clients()
+            clients = self.get_client_snapshot()
         except Exception as e:
-            logger.warning(f"[canvas] clients = self._get_clients() failed: {e}")
+            logger.warning(f"[canvas] clients = self.get_client_snapshot() failed: {e}")
             return
         client_map = {c.get("address"): c for c in clients if c.get("address")}
         for item in self.model.items:
@@ -467,12 +473,11 @@ class DockCanvas(Gtk.DrawingArea):
         self._needs_redraw = True
         self.queue_draw()
 
-    def _on_active_window_changed(self, *args) -> None:
-        try:
-            focused = get_active_window()
-            self._focused_address = (focused or {}).get("address", "")
-        except Exception:
-            self._focused_address = ""
+    def _on_active_window_changed(self, _hyprland, signal) -> None:
+        address = signal.data[0] if signal.data else ""
+        if address and not address.startswith("0x"):
+            address = f"0x{address}"
+        self._focused_address = address
         self._needs_redraw = True
         self.queue_draw()
 
@@ -483,7 +488,10 @@ class DockCanvas(Gtk.DrawingArea):
                 return
             # Coalesce title-change bursts (e.g. terminal typing) into a single
             # client fetch instead of one full `j/clients` IPC per event.
-            self._pending_title_addresses.add(address)
+            self.invalidate_clients()
+            self._pending_title_addresses.add(
+                address if address.startswith("0x") else f"0x{address}"
+            )
             if self._title_update_timer:
                 GLib.source_remove(self._title_update_timer)
             self._title_update_timer = GLib.timeout_add(150, self._apply_pending_titles)
@@ -501,7 +509,7 @@ class DockCanvas(Gtk.DrawingArea):
                 return False
             # Fetch client data once for the whole batch so the expensive IPC
             # call doesn't hold a stale reference to model items across rebuilds.
-            clients = self._get_clients()
+            clients = self.get_client_snapshot()
             for client in clients:
                 address = client.get("address", "")
                 if address not in pending:
@@ -1111,8 +1119,18 @@ class DockCanvas(Gtk.DrawingArea):
 
         return best_match
 
-    def _get_clients(self) -> list:
-        return get_clients()
+    def invalidate_clients(self) -> None:
+        self._clients_snapshot = None
+
+    def get_client_snapshot(self) -> list:
+        now = time.monotonic()
+        snapshot = self._clients_snapshot
+        if snapshot is not None and now - snapshot[0] < _CLIENT_SNAPSHOT_MAX_AGE:
+            return snapshot[1]
+
+        clients = get_clients()
+        self._clients_snapshot = (time.monotonic(), clients)
+        return clients
 
     def _get_focused_window(self) -> Optional[dict]:
         return get_active_window()

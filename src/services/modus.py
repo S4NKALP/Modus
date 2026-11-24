@@ -557,7 +557,9 @@ def open_trash():
 
 
 # Occlusion
-def check_occlusion(occlusion_region, workspace=None) -> bool:
+def check_occlusion(
+    occlusion_region, workspace=None, *, clients: list | None = None
+) -> bool:
     if workspace is None:
         workspace = get_active_workspace_id()
 
@@ -581,7 +583,8 @@ def check_occlusion(occlusion_region, workspace=None) -> bool:
     if not isinstance(occlusion_region, tuple) or len(occlusion_region) != 4:
         return False
 
-    clients = get_clients()
+    if clients is None:
+        clients = get_clients()
     occ_x, occ_y, occ_width, occ_height = occlusion_region
     occ_x2 = occ_x + occ_width
     occ_y2 = occ_y + occ_height

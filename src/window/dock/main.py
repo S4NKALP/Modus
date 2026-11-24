@@ -1,4 +1,4 @@
-from fabric.utils import GLib, logger, random
+from fabric.utils import GLib, logger
 from fabric.widgets.box import Box
 from fabric.widgets.eventbox import EventBox
 from fabric.widgets.revealer import Revealer
@@ -59,9 +59,8 @@ class Dock(Window):
         self.dock_thickness = self.canvas._canvas_edge_thickness()
         self._apply_position()
         self.is_hovered = False
-        self.hide_ticket = 0
+        self._hover_hide_timer_id = None
         self._occlusion_timer_id = None
-        self._occlusion_check_pending = False
         self._hyprland_handlers = []
         self._destroyed = False
 
@@ -72,7 +71,7 @@ class Dock(Window):
 
         if config().get("dock.auto_hide", True):
             self._setup_occlusion_signals()
-        self._check_occlusion_deferred()
+            self._check_occlusion_deferred()
 
     @staticmethod
     def _anchor_for_position() -> str:
@@ -117,51 +116,52 @@ class Dock(Window):
 
     def _setup_occlusion_signals(self) -> None:
         """Subscribe to Hyprland events that affect occlusion."""
+        if self._hyprland_handlers:
+            return
         hyprland = get_modus_service()._hyprland_connection
         events = [
             "event::openwindow",
             "event::closewindow",
             "event::movewindow",
             "event::workspace",
-            "event::fullscreen",
         ]
         for event in events:
-            handler_id = hyprland.connect(
-                event, lambda *_: self._check_occlusion_deferred()
-            )
+            handler_id = hyprland.connect(event, self._check_occlusion_deferred)
             self._hyprland_handlers.append(handler_id)
+        self._hyprland_handlers.append(
+            hyprland.connect("event::fullscreen", self._on_fullscreen_changed)
+        )
 
-    def _check_occlusion_deferred(self) -> None:
+    def _on_fullscreen_changed(self, *_) -> None:
+        self.canvas.invalidate_clients()
+        self._check_occlusion_deferred()
+
+    def _check_occlusion_deferred(self, *_) -> None:
         """Debounce occlusion check to avoid rapid successive checks."""
-        if self._occlusion_check_pending:
+        if self._occlusion_timer_id is not None:
             return
-        self._occlusion_check_pending = True
         self._occlusion_timer_id = GLib.timeout_add(50, self._run_occlusion_check)
 
     def _run_occlusion_check(self) -> bool:
         """Run the actual occlusion check."""
-        self._occlusion_check_pending = False
         self._occlusion_timer_id = None
-        if self._destroyed:
+        if self._destroyed or not config().get("dock.auto_hide", True):
             return False
+
         try:
-            if not config().get("dock_auto_hide", True):
-                return False
-            is_occ = config().get("dock.always_occluded", False) or check_occlusion(
-                self._occlusion_region()
-            )
-            if is_occ and not self.is_hovered and self.revealer.get_reveal_child():
-                self.revealer.set_reveal_child(False)
-            elif not is_occ and not self.revealer.get_reveal_child():
-                self.revealer.set_reveal_child(True)
-            elif is_occ and self.is_hovered:
-                if not self.revealer.get_reveal_child():
-                    self.revealer.set_reveal_child(True)
+            reveal = self.is_hovered or not self._is_occluded()
+            if reveal != self.revealer.get_reveal_child():
+                self.revealer.set_reveal_child(reveal)
         except Exception as e:
             logger.error(f"[Dock] Occlusion check error: {e}")
         return False
 
-    def _on_config_change(self, new_config, old_config) -> None:
+    def _is_occluded(self) -> bool:
+        return config().get("dock.always_occluded", False) or check_occlusion(
+            self._occlusion_region(), clients=self.canvas.get_client_snapshot()
+        )
+
+    def _on_config_change(self, _new_config, old_config) -> None:
         if config().has_changed("dock.enabled", old_config):
             self._update_visibility()
 
@@ -173,8 +173,9 @@ class Dock(Window):
             self.canvas.update_icon_size()
 
         if config().has_changed("dock.auto_hide", old_config):
-            if new_config.get("dock.auto_hide", True):
+            if config().get("dock.auto_hide", True):
                 self._setup_occlusion_signals()
+                self._check_occlusion_deferred()
             else:
                 self._disconnect_occlusion_signals()
                 self.revealer.set_reveal_child(True)
@@ -196,29 +197,35 @@ class Dock(Window):
 
     def on_hover_enter(self) -> None:
         self.is_hovered = True
-        self.hide_ticket = random.getrandbits(32)
+        self._cancel_hover_hide()
         self.revealer.set_reveal_child(True)
 
     def on_hover_leave(self) -> None:
         self.is_hovered = False
-        ticket = random.getrandbits(32)
-        self.hide_ticket = ticket
+        self._cancel_hover_hide()
+        if config().get("dock.auto_hide", True):
+            self._hover_hide_timer_id = GLib.timeout_add(500, self._hide_after_hover)
 
-        def delayed_hide(t):
-            if t == self.hide_ticket and not self.is_hovered:
-                if config().get("dock.auto_hide", True):
-                    is_occ = config().get(
-                        "dock.always_occluded", False
-                    ) or check_occlusion(self._occlusion_region())
-                    if is_occ:
-                        self.revealer.set_reveal_child(False)
+    def _hide_after_hover(self) -> bool:
+        self._hover_hide_timer_id = None
+        if self.is_hovered or not config().get("dock.auto_hide", True):
             return False
+        try:
+            if self._is_occluded():
+                self.revealer.set_reveal_child(False)
+        except Exception as e:
+            logger.error(f"[Dock] Occlusion check error: {e}")
+        return False
 
-        GLib.timeout_add(500, delayed_hide, ticket)
+    def _cancel_hover_hide(self) -> None:
+        if self._hover_hide_timer_id is not None:
+            GLib.source_remove(self._hover_hide_timer_id)
+            self._hover_hide_timer_id = None
 
     def _disconnect_occlusion_signals(self) -> None:
         """Disconnect all Hyprland occlusion signal handlers."""
         self._cancel_occlusion_timer()
+        self._cancel_hover_hide()
         hyprland = get_modus_service()._hyprland_connection
         for handler_id in self._hyprland_handlers:
             try:
@@ -236,11 +243,9 @@ class Dock(Window):
                     f"[Dock] Failed to remove occlusion timer {self._occlusion_timer_id}: {e}"
                 )
             self._occlusion_timer_id = None
-        self._occlusion_check_pending = False
 
     def destroy(self) -> None:
         self._destroyed = True
-        self._cancel_occlusion_timer()
         self._disconnect_occlusion_signals()
         from services.config import off_config_change
 
