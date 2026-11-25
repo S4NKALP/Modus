@@ -39,10 +39,6 @@ dev = [
     "ruff==0.17.3",
 ]
 
-[project.scripts]
-start = "main:main"
-lock = "window.lock:main"
-
 [tool.ruff]
 target-version = "py313"
 line-length = 88
@@ -104,6 +100,9 @@ known-first-party = ["services", "utils", "shared", "window"]
 "src/main.py" = ["E402"]
 "src/window/switcher/main.py" = ["E402"]
 "examples/**" = ["INP001", "D101", "D102", "D103"]
+
+[tool.uv]
+package = false
 
 [tool.uv.sources]
 fabric = { git = "https://github.com/Fabric-Development/fabric.git" }

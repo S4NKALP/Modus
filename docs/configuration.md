@@ -33,7 +33,7 @@ fabric-cli exec modus "settings.toggle()"
 
 ## `config.toml` (Main Settings)
 
-Auto-generated on first run with sensible defaults. Most changes require restarting Modus (`uv run start`).
+Auto-generated on first run with sensible defaults. Most changes require restarting Modus (`uv run python start.py`).
 
 Config is organized into sections. Values are accessed via dot notation (e.g. `panel.battery`).
 

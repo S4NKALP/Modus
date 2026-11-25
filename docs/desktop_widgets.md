@@ -213,7 +213,7 @@ No configuration needed — this is automatic. If widgets ever interfere with ke
 
 The file monitor + poll should clean up within 2 seconds. If not:
 1. Check `journalctl --user -f -t modus` for `[DesktopWidgets] poll found stale:` messages
-2. Restart Modus: `uv run start`
+2. Restart Modus: `uv run python start.py`
 
 ### Position resets after restart?
 

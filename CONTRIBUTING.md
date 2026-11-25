@@ -50,7 +50,7 @@ gcc -shared -fPIC -O2 -o libmenu_button_shim.so libmenu_button_shim.c $(pkg-conf
 cd ../../..
 
 # Run
-uv run start
+uv run python start.py
 ```
 
 ## Project Structure
@@ -115,7 +115,7 @@ Modus/
 3. **Test your changes** by running the app:
 
    ```bash
-   uv run start
+   uv run python start.py
    ```
 
 4. **Commit** with a descriptive message (see [Commit Messages](#commit-messages)).

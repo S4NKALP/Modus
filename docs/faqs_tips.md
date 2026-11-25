@@ -60,7 +60,7 @@ Update `general.weather_location` in `config.toml` (e.g., `"London, UK"` or
 
 The cleanup runs within 2 seconds via file monitor + poll fallback. If it persists:
 - Check `journalctl --user -f -t modus` for stale widget messages
-- Restart Modus: `uv run start`
+- Restart Modus: `uv run python start.py`
 
 ### 10. Desktop widget position resets after restart?
 
@@ -75,7 +75,7 @@ The desktop window is a full-screen layer shell surface, which can intercept poi
 If keybinds still don't work:
 - Check the widget's `size` in `register()` matches its actual rendered size
 - Ensure no widget is expanding beyond its expected bounds (e.g., `h_expand=True` without fixed width)
-- Restart Modus: `uv run start`
+- Restart Modus: `uv run python start.py`
 
 ---
 

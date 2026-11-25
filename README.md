@@ -80,7 +80,7 @@ The interactive installer handles dependencies, builds C-extensions, and configu
 
    ```bash
    cd ~/.config/Modus
-   uv run start
+   uv run python start.py
    ```
 
 </details>
@@ -89,7 +89,7 @@ The interactive installer handles dependencies, builds C-extensions, and configu
 
 - Install recommended [Icon theme](https://github.com/vinceliuice/MacTahoe-icon-theme), [GTK theme](https://github.com/vinceliuice/MacTahoe-gtk-theme), and [Cursor theme](https://github.com/vinceliuice/MacTahoe-icon-theme/tree/main/cursors)
 - Source `config/hypr/modus.lua` in your Hyprland config
-- Lock screen bind: set to `uv run lock`
+- Lock screen bind: set to `uv run python start.py lock`
 
 ## Keybinds
 

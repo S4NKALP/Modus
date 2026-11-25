@@ -52,7 +52,7 @@ If you prefer to install dependencies and compile the extensions manually:
 
 5. **Start Modus:**
    ```bash
-   uv run start
+   uv run python start.py
    ```
 
 > [!TIP]
