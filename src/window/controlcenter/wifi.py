@@ -1,4 +1,4 @@
-from fabric.utils import GLib, idle_add, logger
+from fabric.utils import GLib, logger
 from fabric.widgets.box import Box
 from fabric.widgets.button import Button
 from fabric.widgets.centerbox import CenterBox
@@ -60,8 +60,14 @@ class WifiNetworkSlot(Box):
             self.dimage.add_style_class("connected")
 
         self.network_label = Label(
-            label=self.ssid, name="wifi-network-name", h_align="start", h_expand=True
+            label=self.ssid,
+            name="wifi-network-name",
+            h_align="start",
+            h_expand=True,
+            max_chars_width=24,
+            ellipsization="end",
         )
+        self.status_label = Label(style_classes=["network-row-status"])
 
         # Create lock icon for secured networks
         self.lock_icon = None
@@ -76,7 +82,7 @@ class WifiNetworkSlot(Box):
             orientation="h",
             spacing=8,
         )
-        start_box.children = [self.wifi_icon_box, self.network_label]
+        start_box.children = [self.wifi_icon_box, self.network_label, self.status_label]
         if self.lock_icon:
             start_box.children.append(self.lock_icon)
 
@@ -85,6 +91,7 @@ class WifiNetworkSlot(Box):
                 child=start_box,
                 h_expand=True,
                 name="wifi-network-button",
+                tooltip_text=self.ssid,
                 on_clicked=lambda *_: self.toggle_connecting(),
             )
         ]
@@ -98,7 +105,11 @@ class WifiNetworkSlot(Box):
         self.strength = access_point.strength
         self.is_connected = access_point.is_active
 
-        if access_point.is_active:
+        if (
+            self._anim_state == "connecting"
+            and access_point.is_active
+            and access_point.state == "activated"
+        ):
             self.dimage.remove_style_class("connecting")
             self.dimage.remove_style_class("disconnecting")
             self._anim_state = None
@@ -110,6 +121,8 @@ class WifiNetworkSlot(Box):
         self.on_changed()
 
     def toggle_connecting(self):
+        if self._anim_state or not self.network_service:
+            return
         is_currently_connected = self.access_point.is_active
 
         if is_currently_connected:
@@ -118,10 +131,17 @@ class WifiNetworkSlot(Box):
             self.dimage.add_style_class("disconnecting")
             self._anim_state = "disconnecting"
 
-            if self.network_service:
-                self.network_service.disconnect_wifi()
-            self.is_connected = False
-            GLib.timeout_add(500, lambda: self._reset_disconnect_state())
+            self.on_changed()
+
+            def on_disconnected(success):
+                if self.get_parent():
+                    self._reset_disconnect_state()
+                    if not success:
+                        self.status_label.set_label("Could not disconnect")
+
+            self.network_service.disconnect_wifi(
+                self.access_point, callback=on_disconnected
+            )
         else:
             is_saved = self.network_service and self.network_service.is_network_saved(
                 self.ssid
@@ -134,6 +154,7 @@ class WifiNetworkSlot(Box):
                 self.dimage.set_from_file(connecting_icon)
                 self.dimage.add_style_class("connecting")
                 self._anim_state = "connecting"
+                self.on_changed()
 
                 def on_open_connection_result(success, message):
                     if not self.get_parent():
@@ -144,6 +165,8 @@ class WifiNetworkSlot(Box):
                         self._reset_connect_state()
                         if message == "Wrong password":
                             self._show_password_dialog()
+                        else:
+                            self.status_label.set_label("Connection failed")
 
                 try:
                     if self.network_service:
@@ -176,6 +199,18 @@ class WifiNetworkSlot(Box):
 
     def on_changed(self, *_):
         self.is_connected = self.access_point.is_active
+        self.status_label.set_label(
+            {"connecting": "Connecting…", "disconnecting": "Disconnecting…"}.get(
+                self._anim_state,
+                (
+                    "Connected"
+                    if self.access_point.state == "activated"
+                    else "Connecting…"
+                )
+                if self.is_connected
+                else "",
+            )
+        )
         if self.is_connected:
             self.add_style_class("connected")
         else:
@@ -205,11 +240,12 @@ class WifiNetworkSlot(Box):
             self._reset_connect_state()
             return
 
-        if password.strip():
+        if password and self.network_service:
             connecting_icon = get_wifi_connecting_icon()
             self.dimage.set_from_file(connecting_icon)
             self.dimage.add_style_class("connecting")
             self._anim_state = "connecting"
+            self.on_changed()
 
             def on_connection_result(success, message):
                 """Handle the connection result"""
@@ -419,18 +455,7 @@ class WifiConnections(PullToRefreshMixin, Box):
         self._update_in_progress = False  # Prevent concurrent updates
         self._destroyed = False  # Track if widget is destroyed
         self._signal_ids = []  # Track all service signal IDs for cleanup
-        self._network_ready_fired = False  # Guard against duplicate device-ready
-        self._pending_toggle = None  # Force toggle to target after stale revert
-
-        if self.network_service and self.network_service.wifi_device:
-            idle_add(self.on_network_ready)
-        else:
-            self._signal_ids.append(
-                (
-                    self.network_service,
-                    self.network_service.connect("device-ready", self.on_network_ready),
-                )
-            )
+        self._wifi_signal_ids = []
 
         # Create pull-to-refresh indicator
         self.refresh_indicator = Label(
@@ -438,7 +463,14 @@ class WifiConnections(PullToRefreshMixin, Box):
             label="↓ Pull to scan for networks",
             h_align="center",
             visible=False,
-            style="color: #fff; font-size: 12px; padding: 5px;",
+            style_classes=["network-row-status"],
+        )
+
+        self.scan_button = Button(
+            image=Image(icon_name="view-refresh-symbolic", pixel_size=16),
+            tooltip_text="Scan for networks",
+            on_clicked=self._scan_nearby,
+            style_classes=["network-scan-button"],
         )
 
         title_children = []
@@ -458,14 +490,12 @@ class WifiConnections(PullToRefreshMixin, Box):
 
         self.toggle_button = SmoothSwitch(
             name="toggle-button",
-            on_user_toggle=lambda active: self.on_toggle_changed(
-                self.toggle_button, active
-            ),
+            on_user_toggle=self.on_toggle_changed,
         )
 
         # Create Known Network section
         self.known_networks_label = Label(
-            label="Known Network", h_align="start", name="networks-title"
+            label="Known Networks", h_align="start", name="networks-title"
         )
         self.known_networks = Box(
             spacing=4, orientation="vertical", name="known-networks"
@@ -482,7 +512,7 @@ class WifiConnections(PullToRefreshMixin, Box):
         self.no_networks_label = Label(
             label="No networks available",
             h_align="center",
-            name="no-networks-label",
+            style_classes=["network-empty-state"],
             visible=False,
         )
 
@@ -522,7 +552,9 @@ class WifiConnections(PullToRefreshMixin, Box):
         self.children = [
             CenterBox(
                 start_children=self.title,
-                end_children=self.toggle_button,
+                end_children=Box(
+                    spacing=8, children=[self.scan_button, self.toggle_button]
+                ),
                 name="wifi-widget-top",
             ),
             Separator(orientation="h", name="separator"),
@@ -542,6 +574,14 @@ class WifiConnections(PullToRefreshMixin, Box):
         self.connect("destroy", self.on_destroy)
         self.connect("unmap", self.on_hide)
         self.connect("map", self.on_show)
+        for signal_name in ("device-ready", "device-removed"):
+            self._signal_ids.append(
+                (
+                    self.network_service,
+                    self.network_service.connect(signal_name, self.on_network_ready),
+                )
+            )
+        self.on_network_ready()
 
     def on_show(self, *_):
         """Called when the widget is mapped (popup opened)"""
@@ -569,69 +609,39 @@ class WifiConnections(PullToRefreshMixin, Box):
             self.other_networks.set_visible(False)
             self.other_networks_scrolled.snap_to_size(0)
         else:
-            self.other_networks.set_visible(True)
-            if self.wifi_service:
-                self.wifi_service.scan()
-            # Defer refresh until after the height animation completes
-            idle_add(self._refresh_after_animation)
+            self._scan_nearby()
+
+    def _scan_nearby(self, *_):
+        if self.wifi_service and self.wifi_service.enabled:
+            self.other_networks.show()
+            self.wifi_service.scan()
+            self.update_networks()
 
     def on_network_ready(self, *_):
-        """Called when network service is ready"""
-        if self._network_ready_fired and self.wifi_service:
-            return
         wifi = self.network_service.wifi_device
-        if not wifi:
-            return
-        self._network_ready_fired = True
-        self.wifi_service = wifi
-        # Defer the initial sync: the D-Bus cached property may not yet be
-        # populated when device-ready fires inside _init_devices, causing
-        # enabled to read as False even when WiFi is on.
-        idle_add(
-            lambda: (
-                self.toggle_button.set_active(self.wifi_service.enabled)
-                if self.wifi_service
-                else False
-            )
-        )
-
-        self._signal_ids.append(
-            (
-                self.wifi_service,
-                self.wifi_service.connect(
-                    "notify::enabled", self.on_wifi_enabled_changed
-                ),
-            )
-        )
-        self._signal_ids.append(
-            (
-                self.wifi_service,
-                self.wifi_service.connect("changed", self.update_networks),
-            )
-        )
-
-        # Initial network update
+        if wifi is not self.wifi_service:
+            for handler_id in self._wifi_signal_ids:
+                self.wifi_service.disconnect(handler_id)
+            self.wifi_service = wifi
+            self._wifi_signal_ids = []
+            if wifi:
+                self._wifi_signal_ids = [
+                    wifi.connect("notify::enabled", self.on_wifi_enabled_changed),
+                    wifi.connect("changed", self.update_networks),
+                ]
+        self.on_wifi_enabled_changed()
         self.update_networks()
 
-        # Trigger initial scan so AP list is populated
-        self.wifi_service.scan()
-
-    def on_toggle_changed(self, toggle_button, *_):
-        """Handle WiFi toggle button changes"""
+    def on_toggle_changed(self, active):
         if self.wifi_service:
-            target = toggle_button.get_active()
-            self._pending_toggle = target
-            self.wifi_service.enabled = target
-            self.toggle_button.set_active(target)
+            self.wifi_service.enabled = active
 
     def on_wifi_enabled_changed(self, *_):
-        """Handle WiFi enabled state changes"""
-        if self.wifi_service:
-            if self._pending_toggle is not None:
-                self.toggle_button.set_active(self._pending_toggle)
-                self._pending_toggle = None
-            else:
-                self.toggle_button.set_active(self.wifi_service.enabled)
+        wifi = self.wifi_service
+        self.toggle_button.set_sensitive(wifi is not None)
+        self.toggle_button.set_active(bool(wifi and wifi.enabled))
+        if wifi and wifi.enabled and self.get_mapped():
+            wifi.scan()
 
     def open_network_settings(self, *_):
         """Open NetworkManager connection editor"""
@@ -649,24 +659,21 @@ class WifiConnections(PullToRefreshMixin, Box):
     def update_networks(self, *_):
         """Update the list of available networks"""
         # Prevent concurrent updates and check if destroyed
-        if self._update_in_progress or self._destroyed or not self.wifi_service:
+        if self._update_in_progress or self._destroyed:
             return
 
         self._update_in_progress = True
 
         try:
-            # When WiFi is disabled, clear all network slots
-            if not self.wifi_service.enabled:
-                for child in self.known_networks.get_children():
-                    self.known_networks.remove(child)
-                for child in self.other_networks.get_children():
-                    self.other_networks.remove(child)
-                self.known_networks_scrolled.set_visible(True)
-                self.no_networks_label.set_visible(True)
-                self.other_networks_button.set_visible(True)
-                return
+            wifi = self.wifi_service
+            enabled = bool(wifi and wifi.enabled)
+            self.other_networks_button.set_sensitive(enabled)
+            self.scan_button.set_sensitive(enabled and not wifi.scanning)
+            if not enabled:
+                self.other_networks.hide()
+                self.other_networks_scrolled.snap_to_size(0)
 
-            access_points = self.wifi_service.access_points
+            access_points = wifi.access_points if enabled else []
             known_networks = []
             other_networks = []
 
@@ -677,80 +684,58 @@ class WifiConnections(PullToRefreshMixin, Box):
                     else:
                         other_networks.append(access_point)
 
-            # Get existing networks
-            existing_known = {
-                child.ssid: child for child in self.known_networks.get_children()
+            rows = {
+                row.ssid: row
+                for container in (self.known_networks, self.other_networks)
+                for row in container.get_children()
             }
-            existing_other = {
-                child.ssid: child for child in self.other_networks.get_children()
-            }
-
-            for access_point in known_networks:
-                if not self._destroyed:
-                    if access_point.ssid in existing_known:
-                        slot = existing_known.pop(access_point.ssid)
-                        slot.update_ap(access_point)
-                    elif access_point.ssid in existing_other:
-                        slot = existing_other.pop(access_point.ssid)
-                        slot.update_ap(access_point)
-                        self.other_networks.remove(slot)
-                        self.known_networks.add(slot)
-                    else:
-                        network_slot = WifiNetworkSlot(
-                            access_point,
+            for container, points in (
+                (self.known_networks, known_networks),
+                (self.other_networks, other_networks),
+            ):
+                for index, ap in enumerate(points):
+                    row = rows.pop(ap.ssid, None)
+                    if row is None:
+                        row = WifiNetworkSlot(
+                            ap,
                             self.wifi_service,
                             network_service=self.network_service,
                             parent=self.parent,
                         )
-                        self.known_networks.add(network_slot)
-
-            for access_point in other_networks:
-                if not self._destroyed:
-                    if access_point.ssid in existing_other:
-                        slot = existing_other.pop(access_point.ssid)
-                        slot.update_ap(access_point)
-                    elif access_point.ssid in existing_known:
-                        slot = existing_known.pop(access_point.ssid)
-                        slot.update_ap(access_point)
-                        self.known_networks.remove(slot)
-                        self.other_networks.add(slot)
+                        container.add(row)
                     else:
-                        network_slot = WifiNetworkSlot(
-                            access_point,
-                            self.wifi_service,
-                            network_service=self.network_service,
-                            parent=self.parent,
-                        )
-                        self.other_networks.add(network_slot)
+                        row.update_ap(ap)
+                        if row.get_parent() is not container:
+                            row.get_parent().remove(row)
+                            container.add(row)
+                    container.reorder_child(row, index)
 
-            for slot in existing_known.values():
-                if hasattr(slot, "access_point"):
-                    slot.strength = 0
-                    if slot._anim_state is None:
-                        slot.dimage.set_from_file(get_wifi_icon_for_strength(0))
+            for row in rows.values():
+                row.destroy()
 
-            for slot in existing_other.values():
-                if hasattr(slot, "access_point"):
-                    slot.strength = 0
-                    if slot._anim_state is None:
-                        slot.dimage.set_from_file(get_wifi_icon_for_strength(0))
+            self.known_networks_label.set_visible(bool(known_networks))
+            self.known_networks_scrolled.set_visible(bool(known_networks))
+            self.no_networks_label.set_label(
+                "No Wi-Fi adapter"
+                if wifi is None
+                else "Wi-Fi is off"
+                if not enabled
+                else "Scanning for networks…"
+                if wifi.scanning
+                else "No known networks"
+                if other_networks
+                else "No networks found"
+            )
+            self.no_networks_label.set_visible(not known_networks)
+            scanning = bool(
+                enabled and wifi.scanning and self.other_networks.get_visible()
+            )
+            self.refresh_indicator.set_label("Scanning…")
+            self.refresh_indicator.set_visible(scanning)
 
-            if not self._destroyed:
-                has_known_networks = len(known_networks) > 0
-                has_other_networks = len(other_networks) > 0
-                has_any_networks = has_known_networks or has_other_networks
-
-                self.known_networks_scrolled.set_visible(True)
-                self.no_networks_label.set_visible(not has_any_networks)
-                self.other_networks_button.set_visible(True)  # Always visible
-                self.refresh_network_states()
-
-                if self.other_networks.get_visible():
-                    other_children = self.other_networks.get_children()
-                    if other_children:
-                        nat_h = self.other_networks.get_preferred_height()[1]
-                        if nat_h > 0:
-                            self.other_networks_scrolled.snap_to_size(min(nat_h, 300))
+            if self.other_networks.get_visible():
+                nat_h = self.other_networks.get_preferred_height()[1]
+                self.other_networks_scrolled.snap_to_size(min(nat_h, 300))
 
         except Exception as e:
             logger.error(f"[WiFi] Error during update_networks: {e}")
@@ -765,16 +750,6 @@ class WifiConnections(PullToRefreshMixin, Box):
         if not ssid or ssid == "Unknown":
             return False
         return self.network_service.is_network_saved(ssid)
-
-    def refresh_network_states(self, *_):
-        """Refresh connection states for all network slots"""
-        for child in self.known_networks.get_children():
-            if hasattr(child, "on_changed"):
-                child.on_changed()
-
-        for child in self.other_networks.get_children():
-            if hasattr(child, "on_changed"):
-                child.on_changed()
 
     def force_network_refresh(self):
         """Force an immediate refresh of the network list"""
@@ -809,6 +784,9 @@ class WifiConnections(PullToRefreshMixin, Box):
             except Exception as e:
                 logger.error(f"[WiFi] Failed to disconnect signal {sig_id}: {e}")
         self._signal_ids.clear()
+        for handler_id in self._wifi_signal_ids:
+            self.wifi_service.disconnect(handler_id)
+        self._wifi_signal_ids.clear()
         self.wifi_service = None
         self.network_service = None
 

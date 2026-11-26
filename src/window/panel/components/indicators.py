@@ -5,7 +5,7 @@ from fabric.widgets.label import Label
 
 from services.battery import Battery
 from services.bluetooth import BluetoothClient
-from services.network import DEVICE_TYPE_BLUETOOTH, NetworkClient
+from services.network import DEVICE_TYPE_BLUETOOTH, NetworkClient, Wifi
 from shared.window.applet_window import AppletWindow
 from shared.window.battery_widget import BatteryControl
 from utils.functions import format_duration, get_wifi_icon_for_strength
@@ -97,13 +97,16 @@ class BluetoothIndicator(Box):
     def update_state(self):
         if not self.bluetooth.enabled:
             self.bt_icon.dynamic_file("applets/bluetooth-off-clear.svg")
-            tooltip = "Bluetooth disabled"
+            tooltip = (
+                "Bluetooth disabled"
+                if self.bluetooth.adapters
+                else "No Bluetooth adapter"
+            )
         else:
             connected_devices = self.bluetooth.connected_devices
             if connected_devices:
-                self.bt_icon.dynamic_file("applets/bluetooth-clear.svg")
-                if len(connected_devices) >= 1:
-                    self.bt_icon.dynamic_file("applets/bluetooth-paired.svg")
+                self.bt_icon.dynamic_file("applets/bluetooth-paired.svg")
+                if len(connected_devices) == 1:
                     device = connected_devices[0]
                     tooltip = f"Connected to {device.alias}"
                     if device.battery_percentage > 0:
@@ -169,7 +172,8 @@ class NetworkIndicator(Box):
 
         self.network_service = NetworkClient()
         self._connected_eth_paths: set[str] = set()
-        self._connected_wifi_paths: set[str] = set()
+        self._connected_wifi: Wifi | None = None
+        self._wifi_handler_id: int | None = None
 
         self.network_icon = svg_file("applets/wifi-clear.svg", size=22)
 
@@ -217,11 +221,21 @@ class NetworkIndicator(Box):
     def on_wifi_device_added(self, *args):
         """Called when WiFi device is added"""
         wifi = self.network_service.wifi_device
-        if wifi is not None and wifi._device_path not in self._connected_wifi_paths:
-            wifi.connect("changed", self.on_network_direct_changed)
-            self._connected_wifi_paths.add(wifi._device_path)
+        if wifi is not self._connected_wifi:
+            self._disconnect_wifi()
+            self._connected_wifi = wifi
+            if wifi:
+                self._wifi_handler_id = wifi.connect(
+                    "changed", self.on_network_direct_changed
+                )
         self.update_modus_service_wlan_state()
         self.update_state()
+
+    def _disconnect_wifi(self):
+        if self._connected_wifi is not None and self._wifi_handler_id is not None:
+            self._connected_wifi.disconnect(self._wifi_handler_id)
+        self._connected_wifi = None
+        self._wifi_handler_id = None
 
     def on_ethernet_device_added(self, *args):
         # Track every wired device (e.g. USB tethering adds one) so any of
@@ -238,8 +252,7 @@ class NetworkIndicator(Box):
         self.update_state()
 
     def on_network_changed(self, *args):
-        self.update_modus_service_wlan_state()
-        self.update_state()
+        self.on_wifi_device_added()
 
     def update_modus_service_wlan_state(self):
         wlan_state = "disconnected"
@@ -252,7 +265,7 @@ class NetworkIndicator(Box):
 
             # Ethernet (including USB tethering) must be considered even when
             # a disconnected wifi device is present
-            if wifi and wifi.enabled and wifi.ssid and wifi.ssid != "Disconnected":
+            if wifi and wifi.enabled and wifi.state == "activated":
                 wlan_state = f"connected:{wifi.ssid}"
                 if wifi.strength >= 0:
                     wlan_state += f":{wifi.strength}%"
@@ -279,9 +292,7 @@ class NetworkIndicator(Box):
         else:
             wifi = self.network_service.wifi_device
             ethernet = self.network_service.get_ethernet_device()
-            wifi_connected = (
-                wifi and wifi.enabled and wifi.ssid and wifi.ssid != "Disconnected"
-            )
+            wifi_connected = wifi and wifi.enabled and wifi.state == "activated"
 
             if wifi_connected:
                 # WiFi takes priority when actually connected
@@ -537,17 +548,7 @@ def add_destroy_to_indicators():
                 self.network_service.disconnect_by_func(self.on_ethernet_device_added)
                 self.network_service.disconnect_by_func(self.on_network_changed)
 
-                # Also disconnect from the devices themselves if they exist
-                for wifi_path in self._connected_wifi_paths:
-                    wifi = getattr(self.network_service, "wifi_devices", {}).get(
-                        wifi_path
-                    )
-                    if wifi is None:
-                        continue
-                    try:
-                        wifi.disconnect_by_func(self.on_network_direct_changed)
-                    except Exception as e:
-                        logger.error(f"An error occurred: {e}")
+                self._disconnect_wifi()
                 for eth_path in self._connected_eth_paths:
                     eth = getattr(self.network_service, "ethernet_devices", {}).get(
                         eth_path

@@ -144,8 +144,14 @@ class BluetoothDevice(Service):
 
     @connecting.setter
     def connecting(self, value: bool):
+        self._request_connection(value)
+
+    def _request_connection(self, value: bool, callback=None):
+        if self._connecting or self._closed:
+            return
         self._connecting = True
         self.notify("connecting")
+        self.emit("changed")
 
         def _cb(proxy, res, _):
             try:
@@ -159,9 +165,12 @@ class BluetoothDevice(Service):
                 )
             finally:
                 self._connecting = False
-                self.notify("connecting")
-                self.notify("connected")
-                self.emit("changed")
+                if not self._closed:
+                    self.notify("connecting")
+                    self.notify("connected")
+                    self.emit("changed")
+                    if callback:
+                        callback(self.connected)
 
         method = "Connect" if value else "Disconnect"
         self._proxy.call(method, None, Gio.DBusCallFlags.NONE, 30000, None, _cb, None)
@@ -389,14 +398,12 @@ class BluetoothDevice(Service):
         *args: P.args,
         **kwargs: P.kwargs,
     ):
-        self.connecting = connect
-        if callback:
-
-            def _once(*_):
-                callback(self.connected, *args, **kwargs)
-                self.disconnect(_id)
-
-            _id = self.connect("changed", _once)
+        self._request_connection(
+            connect,
+            (lambda connected: callback(connected, *args, **kwargs))
+            if callback
+            else None,
+        )
 
 
 class BluetoothAdapter(Service):
@@ -461,8 +468,6 @@ class BluetoothAdapter(Service):
 
     @scanning.setter
     def scanning(self, value: bool):
-        if value == self.scanning:
-            return
         method = "StartDiscovery" if value else "StopDiscovery"
         self._proxy.call(
             method,
@@ -510,16 +515,20 @@ class BluetoothAdapter(Service):
         return _unpack_variant(self._props.get(name))
 
     def _set_prop(self, name: str, value: GLib.Variant):
-        try:
-            self._proxy.call_sync(
-                "org.freedesktop.DBus.Properties.Set",
-                GLib.Variant("(ssv)", (BLUEZ_ADAPTER_IFACE, name, value)),
-                Gio.DBusCallFlags.NONE,
-                5000,
-                None,
-            )
-        except Exception as e:
-            logger.warning(f"[Bluetooth] Set {name} on {self._object_path} failed: {e}")
+        def finish(proxy, result, _data):
+            self._finish_call(proxy, result, f"Set {name}")
+            if self._prop_sub_id:
+                self.emit("changed")
+
+        self._proxy.call(
+            "org.freedesktop.DBus.Properties.Set",
+            GLib.Variant("(ssv)", (BLUEZ_ADAPTER_IFACE, name, value)),
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+            finish,
+            None,
+        )
 
     def _finish_call(self, proxy, res, method: str):
         try:
@@ -608,13 +617,12 @@ class BluetoothAdapter(Service):
         """Start discovery and automatically stop after duration_ms."""
         if self._scan_timeout_id:
             GLib.source_remove(self._scan_timeout_id)
-            self._scan_timeout_id = 0
-
-        self.scanning = True
+        else:
+            self.scanning = True
 
         def _stop():
-            self.scanning = False
             self._scan_timeout_id = 0
+            self.scanning = False
             return False
 
         self._scan_timeout_id = GLib.timeout_add(duration_ms, _stop)
@@ -623,18 +631,16 @@ class BluetoothAdapter(Service):
         if self._scan_timeout_id:
             GLib.source_remove(self._scan_timeout_id)
             self._scan_timeout_id = 0
-        self.scanning = False
+            self.scanning = False
 
     def toggle_scan(self):
-        if self.scanning:
+        if self._scan_timeout_id:
             self.stop_scan()
         else:
             self.scan()
 
     def close(self):
-        if self._scan_timeout_id:
-            GLib.source_remove(self._scan_timeout_id)
-            self._scan_timeout_id = 0
+        self.stop_scan()
         if self._prop_sub_id:
             self._bus.signal_unsubscribe(self._prop_sub_id)
             self._prop_sub_id = 0
@@ -875,6 +881,10 @@ class BluetoothClient(Service):
         for a in self._adapters.values():
             if a.powered:
                 a.scan()
+
+    def stop_scan(self):
+        for adapter in self._adapters.values():
+            adapter.stop_scan()
 
     def toggle_scan(self):
         for a in self._adapters.values():

@@ -123,3 +123,30 @@
 #dns-check-icon {
   color: @glass-active;
 }
+
+.network-empty-state,
+.network-row-status {
+  color: @glass-text-secondary;
+  font-size: apply(font-sm);
+}
+
+.network-empty-state {
+  padding: 8px 6px;
+}
+
+.network-row-status {
+  margin-left: 6px;
+}
+
+#wifi-network-slot.connected .network-row-status {
+  color: @glass-accent;
+}
+
+.network-scan-button {
+  padding: 4px 6px;
+  border-radius: apply(radius-sm);
+}
+
+.network-scan-button:hover {
+  background-color: @glass-hover;
+}

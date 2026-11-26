@@ -93,7 +93,7 @@ class ModusControlCenter(AppletWindow):
         # Initialize network service for WiFi toggle - lazy load
         self.network_service = None
         self.wifi_service = None
-        self._network_ready_fired = False
+        self._wifi_signal_id = None
 
         # Initialize flight mode and caffeine states - lazy load
         self.caffeine_mode = False
@@ -103,34 +103,15 @@ class ModusControlCenter(AppletWindow):
         self.add_keybinding("Escape", self.hide_controlcenter)
 
         volume = 100
-        # Get initial values and connect signals - store connection IDs for cleanup
-        wlan = modus_service.wlan if modus_service.wlan else "No Connection"
-        bluetooth = modus_service.bluetooth if modus_service.bluetooth else "Off"
-
-        if wlan.startswith("connected:"):
-            parts = wlan.split(":")
-            wlan_display = parts[1] if len(parts) >= 2 else "Connected"
-        else:
-            wlan_display = wlan
-
         self.wlan_label = Label(
-            label=wlan_display,
+            label="Unavailable",
             name="wifi-widget-label",
             max_chars_width=15,
             h_align="start",
             ellipsization="end",
         )
-        if bluetooth != "disabled":
-            if bluetooth.startswith("connected:"):
-                parts = bluetooth.split(":")
-                bluetooth_display = parts[1] if len(parts) >= 2 else "Connected"
-            else:
-                bluetooth_display = "On"
-        else:
-            bluetooth_display = "Off"
-
         self.bluetooth_label = Label(
-            label=bluetooth_display,
+            label="Unavailable",
             name="bluetooth-widget-label",
             max_chars_width=15,
             ellipsization="end",
@@ -175,16 +156,9 @@ class ModusControlCenter(AppletWindow):
         self.has_per_app_volume_open = False
         self.has_expanded_player_open = False
 
-        self.bluetooth_svg = svg_file(
-            (
-                "applets/bluetooth.svg"
-                if bluetooth != "disabled"
-                else "applets/bluetooth-off.svg"
-            ),
-            size=42,
-        )
+        self.bluetooth_svg = svg_file("applets/bluetooth-off.svg", size=42)
         self.wifi_svg = svg_file(
-            "applets/wifi.svg" if wlan != "No Connection" else "applets/wifi-off.svg",
+            "applets/wifi-off.svg",
             size=42,
         )
 
@@ -575,8 +549,19 @@ class ModusControlCenter(AppletWindow):
             try:
                 logger.debug("Initializing control center resources...")
 
-                # Connect network signal (service created earlier in __init__)
-                self.network_service.connect("device-ready", self.on_network_ready)
+                for signal_name in ("device-ready", "device-removed"):
+                    self._signal_connections.append(
+                        (
+                            self.network_service,
+                            self.network_service.connect(
+                                signal_name, self.on_network_ready
+                            ),
+                        )
+                    )
+                client = self.bluetooth_man.client
+                self._signal_connections.append(
+                    (client, client.connect("changed", self.update_bluetooth_tile))
+                )
 
                 # Store signal connections as (obj, handler_id) tuples for proper cleanup
                 self._signal_connections.extend(
@@ -588,16 +573,6 @@ class ModusControlCenter(AppletWindow):
                         (
                             audio_service,
                             audio_service.connect("changed", self.volume_changed),
-                        ),
-                        (
-                            modus_service,
-                            modus_service.connect("wlan-changed", self.wlan_changed),
-                        ),
-                        (
-                            modus_service,
-                            modus_service.connect(
-                                "bluetooth-changed", self.bluetooth_changed
-                            ),
                         ),
                         (
                             modus_service,
@@ -637,6 +612,8 @@ class ModusControlCenter(AppletWindow):
 
         self._signals_connected = True
         self._check_initial_states()
+        self.on_network_ready()
+        self.update_bluetooth_tile()
 
     def _disconnect_signals_when_hidden(self):
         """Deactivate handlers when hidden, but keep signal connections intact.
@@ -860,59 +837,67 @@ class ModusControlCenter(AppletWindow):
         return True
 
     def toggle_bluetooth(self, *_):
-        if not self._resources_initialized:
+        if self._resources_initialized and self.bluetooth_man:
+            client = self.bluetooth_man.client
+            if client.adapters:
+                set_bluetooth_enabled_with_fallback(client, not client.enabled)
+
+    def update_bluetooth_tile(self, *_):
+        if not self._signals_connected or not self.bluetooth_man:
             return
-        try:
-            if self.bluetooth_man and hasattr(self.bluetooth_man, "client"):
-                client = self.bluetooth_man.client
-                target = not client.enabled
-                set_bluetooth_enabled_with_fallback(client, target)
-                client.notify("enabled")
-                self.bluetooth_svg.dynamic_file(
-                    "applets/bluetooth.svg" if target else "applets/bluetooth-off.svg"
-                )
-                self.bluetooth_label.set_label("On" if target else "Off")
-            else:
-                logger.warning("Bluetooth client not available for toggling")
-        except Exception as e:
-            logger.warning(f"Failed to toggle bluetooth: {e}")
+        client = self.bluetooth_man.client
+        enabled = client.enabled
+        connected = client.connected_devices if enabled else []
+        if len(connected) == 1:
+            label = connected[0].alias or connected[0].name or "Connected"
+        elif connected:
+            label = f"{len(connected)} connected"
+        else:
+            label = "On" if enabled else "Off" if client.adapters else "Unavailable"
+        self.bluetooth_svg.dynamic_file(
+            "applets/bluetooth.svg" if enabled else "applets/bluetooth-off.svg"
+        )
+        self.bluetooth_label.set_label(label)
 
     def on_network_ready(self, *_):
-        if self._network_ready_fired and self.wifi_service:
-            return
         wifi = self.network_service.wifi_device
-        if not wifi:
-            return
-        self._network_ready_fired = True
-        self.wifi_service = wifi
-        self._signal_connections.append(
-            (
-                self.wifi_service,
-                self.wifi_service.connect("notify::enabled", self.update_wifi_icon),
+        if wifi is not self.wifi_service:
+            if self._wifi_signal_id is not None:
+                self.wifi_service.disconnect(self._wifi_signal_id)
+            self.wifi_service = wifi
+            self._wifi_signal_id = (
+                wifi.connect("changed", self.update_wifi_tile) if wifi else None
             )
-        )
+        self.update_wifi_tile()
 
-    def update_wifi_icon(self, *_):
-        try:
-            if self.wifi_service and self.wifi_svg:
-                is_enabled = self.wifi_service.enabled
-                self.wifi_svg.dynamic_file(
-                    "applets/wifi.svg" if is_enabled else "applets/wifi-off.svg"
-                )
-        except Exception as e:
-            logger.warning(f"Failed to update WiFi icon: {e}")
+    def update_wifi_tile(self, *_):
+        if not self._signals_connected:
+            return
+        wifi = self.wifi_service
+        enabled = bool(wifi and wifi.enabled)
+        if not enabled:
+            label = "Off" if wifi else "Unavailable"
+        elif wifi.state == "activated":
+            label = wifi.ssid
+        elif wifi.state in (
+            "prepare",
+            "config",
+            "need_auth",
+            "ip_config",
+            "ip_check",
+            "secondaries",
+        ):
+            label = "Connecting…"
+        else:
+            label = "Not connected"
+        self.wifi_svg.dynamic_file(
+            "applets/wifi.svg" if enabled else "applets/wifi-off.svg"
+        )
+        self.wlan_label.set_label(label)
 
     def toggle_wifi(self, *_):
-        if not self._resources_initialized:
-            return
-        try:
-            if self.wifi_service:
-                target = not self.wifi_service.enabled
-                self.wifi_service.enabled = target
-            else:
-                logger.warning("WiFi device not available for toggling")
-        except Exception as e:
-            logger.warning(f"Failed to toggle wifi: {e}")
+        if self._resources_initialized and self.wifi_service:
+            self.wifi_service.toggle_wifi()
 
     def set_children(self, children):
         self.children = children
@@ -1027,52 +1012,6 @@ class ModusControlCenter(AppletWindow):
             lambda: self.volume_scale.set_value(int(audio_service.speaker.volume))
         )
 
-    def wlan_changed(self, _, wlan):
-        if not self._signals_connected:
-            return
-        self.wifi_svg.dynamic_file(
-            "applets/wifi.svg" if wlan != "No Connection" else "applets/wifi-off.svg"
-        )
-        if wlan != "No Connection":
-            if wlan.startswith("connected:"):
-                parts = wlan.split(":")
-                if len(parts) >= 2:
-                    wifi_name = parts[1]
-                    GLib.idle_add(
-                        lambda: self.wlan_label.set_property("label", wifi_name)
-                    )
-                else:
-                    GLib.idle_add(
-                        lambda: self.wlan_label.set_property("label", "Connected")
-                    )
-            else:
-                GLib.idle_add(lambda: self.wlan_label.set_property("label", wlan))
-        else:
-            GLib.idle_add(lambda: self.wlan_label.set_property("label", wlan))
-
-    def bluetooth_changed(self, _, bluetooth):
-        if not self._signals_connected:
-            return
-        self.bluetooth_svg.dynamic_file(
-            "applets/bluetooth.svg"
-            if bluetooth != "disabled"
-            else "applets/bluetooth-off.svg"
-        )
-        if bluetooth != "disabled":
-            if bluetooth.startswith("connected:"):
-                parts = bluetooth.split(":")
-                if len(parts) >= 2:
-                    device_name = parts[1]
-                    GLib.idle_add(lambda: self.bluetooth_label.set_label(device_name))
-                else:
-                    GLib.idle_add(lambda: self.bluetooth_label.set_label("Connected"))
-            elif bluetooth == "enabled":
-                GLib.idle_add(lambda: self.bluetooth_label.set_label("On"))
-            else:
-                GLib.idle_add(lambda: self.bluetooth_label.set_label("On"))
-        else:
-            GLib.idle_add(lambda: self.bluetooth_label.set_label("Off"))
-
     def audio_changed(self, *_):
         if not self._signals_connected:
             return
@@ -1147,19 +1086,11 @@ class ModusControlCenter(AppletWindow):
                     logger.warning(f"Failed to destroy Bluetooth manager: {e}")
                 self.bluetooth_man = None
 
-            if self.network_service:
-                try:
-                    self.network_service.destroy()
-                except Exception as e:
-                    logger.warning(f"Failed to destroy network service: {e}")
-                self.network_service = None
-
-            if self.wifi_service:
-                try:
-                    self.wifi_service.disconnect_by_func(self.update_wifi_icon)
-                except Exception as e:
-                    logger.warning(f"Failed to disconnect WiFi service: {e}")
-                self.wifi_service = None
+            if self._wifi_signal_id is not None:
+                self.wifi_service.disconnect(self._wifi_signal_id)
+                self._wifi_signal_id = None
+            self.wifi_service = None
+            self.network_service = None
 
             self._resources_initialized = False
 

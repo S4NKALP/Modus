@@ -247,14 +247,28 @@ class NmProxy:
 
     @wireless_enabled.setter
     def wireless_enabled(self, value: bool):
-        self._nm.set_cached_property("WirelessEnabled", GLib.Variant("b", value))
-        _call(
-            self._nm,
+        self.set_wireless_enabled(value)
+
+    def set_wireless_enabled(self, value: bool, on_finished=None):
+        def finish(proxy, result, _data):
+            try:
+                proxy.call_finish(result)
+            except GLib.Error as e:
+                logger.warning(f"[Network] Failed to set Wi-Fi radio: {e}")
+            finally:
+                if on_finished:
+                    on_finished()
+
+        self._nm.call(
             "org.freedesktop.DBus.Properties.Set",
             GLib.Variant(
-                "(ssv)",
-                (NM_IFACE, "WirelessEnabled", GLib.Variant("b", value)),
+                "(ssv)", (NM_IFACE, "WirelessEnabled", GLib.Variant("b", value))
             ),
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+            finish,
+            None,
         )
 
     @property
@@ -286,7 +300,7 @@ class NmProxy:
         return _call(
             self._nm,
             "AddAndActivateConnection",
-            GLib.Variant("(sa{sv}ss)", ("", settings, device_path, ap_path)),
+            GLib.Variant("(a{sa{sv}}oo)", (settings, device_path, ap_path)),
         )
 
     def deactivate_connection(self, active_conn_path: str) -> bool:
@@ -296,7 +310,7 @@ class NmProxy:
                 "DeactivateConnection",
                 GLib.Variant("(o)", (active_conn_path,)),
             )
-            is True
+            is not None
         )
 
     #  Device enumeration
@@ -335,18 +349,24 @@ class NmProxy:
                     continue
                 # Deduplicate by ssid, keep best (mirrors Rust logic)
                 existing = aps.get(ap.ssid)
-                if existing and AccessPointData.is_better(
-                    existing.max_bitrate,
-                    existing.frequency,
-                    existing.strength,
-                    ap.max_bitrate,
-                    ap.frequency,
-                    ap.strength,
-                ):
-                    continue
+                if existing:
+                    if existing.is_active and not ap.is_active:
+                        continue
+                    if existing.is_active == ap.is_active and AccessPointData.is_better(
+                        existing.max_bitrate,
+                        existing.frequency,
+                        existing.strength,
+                        ap.max_bitrate,
+                        ap.frequency,
+                        ap.strength,
+                    ):
+                        continue
                 aps[ap.ssid] = ap
 
-        return sorted(aps.values(), key=lambda a: a.strength, reverse=True)
+        return sorted(
+            aps.values(),
+            key=lambda ap: (not ap.is_active, -ap.strength, ap.ssid.casefold()),
+        )
 
     def _read_ap(
         self, ap_path: str, dev_path: str, device_state: str, is_active: bool = False
@@ -383,7 +403,8 @@ class NmProxy:
 
     def active_access_point_path(self, dev_path: str) -> str | None:
         wdev = _make_proxy(self._bus, dev_path, NM_WIRELESS_IFACE)
-        return _get(wdev, "ActiveAccessPoint")
+        path = _get(wdev, "ActiveAccessPoint")
+        return path if path and path != "/" else None
 
     def active_connections_info(self) -> list[ActiveConnectionInfo]:
         """Get info about active connections.
@@ -574,6 +595,8 @@ class Wifi(Service):
         self._handler_id: int | None = None
         self._nm_handler_id: int | None = None
         self._device_handler_id: int | None = None
+        self._scan_timeout_id = 0
+        self._scan_request = None
         super().__init__(**kwargs)
 
         # Watch for active access point changes on this device
@@ -596,6 +619,13 @@ class Wifi(Service):
         self._refresh_active_ap()
 
     def close(self):
+        if self._scan_request:
+            self._scan_request.cancel()
+            self._scan_request = None
+        if self._scan_timeout_id:
+            GLib.source_remove(self._scan_timeout_id)
+            self._scan_timeout_id = 0
+        self._scanning = False
         if self._nm_handler_id is not None:
             try:
                 self._nm._nm.disconnect(self._nm_handler_id)
@@ -626,6 +656,8 @@ class Wifi(Service):
 
     def _on_device_props_changed(self, proxy, changed, invalidated):
         props = changed.unpack() if changed else {}
+        if "LastScan" in props and self.scanning:
+            self._finish_scan()
         if "ActiveAccessPoint" in props or "AccessPoints" in props:
             self._refresh_active_ap()
             self.emit("changed")
@@ -675,24 +707,45 @@ class Wifi(Service):
         self._nm.wireless_enabled = not self._nm.wireless_enabled
 
     def scan(self):
-        if getattr(self, "_scanning", False):
+        if not self.enabled or self.scanning:
             return
         self._scanning = True
+        self._scan_request = Gio.Cancellable.new()
+        self._scan_timeout_id = GLib.timeout_add_seconds(10, self._on_scan_timeout)
         self.notify("scanning")
         self.emit("changed")
+        wdev = _make_proxy(self._nm._bus, self._device_path, NM_WIRELESS_IFACE)
+        wdev.call(
+            "RequestScan",
+            GLib.Variant("(a{sv})", ({},)),
+            Gio.DBusCallFlags.NONE,
+            5000,
+            self._scan_request,
+            self._on_scan_requested,
+            self._scan_request,
+        )
 
-        def _finish():
-            self._scanning = False
-            self.notify("scanning")
-            self.emit("changed")
-            return False
+    def _on_scan_requested(self, proxy, result, request):
+        try:
+            proxy.call_finish(result)
+        except GLib.Error as e:
+            if request is self._scan_request:
+                logger.warning(f"[Network] Wi-Fi scan request failed: {e}")
+                self._finish_scan()
 
-        def _do_scan():
-            self._nm.request_scan(self._device_path)
-            GLib.timeout_add(3000, _finish)
-            return False
+    def _on_scan_timeout(self):
+        self._scan_timeout_id = 0
+        self._finish_scan()
+        return False
 
-        GLib.idle_add(_do_scan)
+    def _finish_scan(self):
+        if self._scan_timeout_id:
+            GLib.source_remove(self._scan_timeout_id)
+            self._scan_timeout_id = 0
+        self._scan_request = None
+        self._scanning = False
+        self.notify("scanning")
+        self.emit("changed")
 
     @Property(bool, "read-write", default_value=False)
     def enabled(self) -> bool:
@@ -700,7 +753,7 @@ class Wifi(Service):
 
     @enabled.setter
     def enabled(self, value: bool):
-        self._nm.wireless_enabled = value
+        self._nm.set_wireless_enabled(value, lambda: self.notify("enabled"))
 
     @Property(int, "readable")
     def strength(self) -> int:
@@ -746,7 +799,7 @@ class Wifi(Service):
         ssid_data = self._get_active_ap_prop("Ssid")
         return _ssid_bytes_to_str(ssid_data) if ssid_data else "Disconnected"
 
-    @Property(int, "readable")
+    @Property(str, "readable")
     def state(self) -> str:
         return self._nm._device_state_name(self._device_path)
 
@@ -978,28 +1031,20 @@ class NetworkClient(Service):
     def _handle_device_removed(self, dev_path: str):
         if not self._nm:
             return
-        dtype = self._nm._device_type(dev_path)
         iface = dev_path.split("/")[-1]
-
-        if dtype == DEVICE_TYPE_WIFI:
-            wifi = self.wifi_devices.pop(dev_path, None)
-            if wifi is None:
-                return
+        # The object may already be gone from NetworkManager.
+        if wifi := self.wifi_devices.pop(dev_path, None):
             if self.wifi_device is wifi:
                 self.wifi_device = next(iter(self.wifi_devices.values()), None)
             wifi.close()
             logger.info(f"[Network] Wifi device removed: {iface}")
             self.emit("device-removed", iface)
 
-        elif dtype in (DEVICE_TYPE_ETHERNET, DEVICE_TYPE_BLUETOOTH):
-            ethernet = self.ethernet_devices.pop(dev_path, None)
-            if ethernet is not None:
-                ethernet.close()
-                if self.ethernet_device is ethernet:
-                    self.ethernet_device = next(
-                        iter(self.ethernet_devices.values()), None
-                    )
-                self.emit("device-removed", iface)
+        if ethernet := self.ethernet_devices.pop(dev_path, None):
+            ethernet.close()
+            if self.ethernet_device is ethernet:
+                self.ethernet_device = next(iter(self.ethernet_devices.values()), None)
+            self.emit("device-removed", iface)
 
         # Drop cached proxies now that signal handlers are disconnected and the
         # removed device is no longer referenced.
@@ -1083,7 +1128,9 @@ class NetworkClient(Service):
                 )
                 ok = bool(result)
                 if callback:
-                    GLib.idle_add(callback, ok, "")
+                    GLib.idle_add(
+                        callback, ok, "" if ok else "Could not start connection"
+                    )
             except Exception as e:
                 logger.error(f"[Network] Connect failed: {e}")
                 if callback:
@@ -1135,7 +1182,9 @@ class NetworkClient(Service):
                 )
                 ok = bool(result)
                 if callback:
-                    GLib.idle_add(callback, ok, "")
+                    GLib.idle_add(
+                        callback, ok, "" if ok else "Could not start connection"
+                    )
             except Exception as e:
                 logger.error(f"[Network] Connect with password failed: {e}")
                 if callback:
@@ -1145,20 +1194,28 @@ class NetworkClient(Service):
 
         threading.Thread(target=_do_connect, daemon=True).start()
 
-    def disconnect_wifi(self):
-        if not self._nm or not self.wifi_device:
+    def disconnect_wifi(self, ap: AccessPointData | None = None, callback=None):
+        wifi = self.wifi_device
+        if not self._nm or not wifi:
+            if callback:
+                callback(False)
             return
 
+        device_path = ap.device_path if ap else wifi._device_path
+
         def _do_disconnect():
+            success = False
             for ac_path in self._nm.active_connection_paths:
                 try:
                     ac = _make_proxy(self._nm._bus, ac_path, NM_ACTIVE_CONN_IFACE)
                     devices = _get(ac, "Devices") or []
-                    if self.wifi_device._device_path in devices:
-                        self._nm.deactivate_connection(ac_path)
+                    if device_path in devices and _get(ac, "Type") == "802-11-wireless":
+                        success = self._nm.deactivate_connection(ac_path)
                         break
-                except Exception:
-                    continue
+                except GLib.Error as e:
+                    logger.warning(f"[Network] Could not read active connection: {e}")
+            if callback:
+                GLib.idle_add(callback, success)
 
         import threading
 

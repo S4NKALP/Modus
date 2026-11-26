@@ -1,6 +1,6 @@
 from enum import Enum, auto
 
-from fabric.utils import GLib, Gtk, idle_add, logger
+from fabric.utils import GLib, Gtk, logger
 from fabric.widgets.box import Box
 from fabric.widgets.button import Button
 from fabric.widgets.centerbox import CenterBox
@@ -99,7 +99,11 @@ class BluetoothDeviceSlot(Box):
 
         button_children = [
             self.dimage,
-            Label(label=device.name),
+            Label(
+                label=device.alias or device.name,
+                max_chars_width=22,
+                ellipsization="end",
+            ),
             Box(h_expand=True),  # Spacer
             self.status_icon,
         ]
@@ -111,6 +115,7 @@ class BluetoothDeviceSlot(Box):
             on_clicked=lambda *_: self.toggle_connecting(),
             h_expand=True,
             h_align="fill",
+            tooltip_text=device.alias or device.name,
             child=Box(
                 orientation="h",
                 h_expand=True,
@@ -126,7 +131,7 @@ class BluetoothDeviceSlot(Box):
         self.device_button.connect("button-press-event", self._on_button_press)
 
         self._refresh_state()
-        self.device.emit("changed")
+        self.on_changed()
 
     def _get_icon_for_device(self, device) -> str:
         return getattr(device, "type", None) or getattr(
@@ -154,25 +159,26 @@ class BluetoothDeviceSlot(Box):
         self.remove_style_class("button-hovered")
 
     def toggle_connecting(self):
-        if self._destroyed:
-            return
-        if self._state == BTState.CONNECTED:
-            self.device.connecting = False
-            self._set_state(BTState.IDLE)
-        elif self._state != BTState.CONNECTING:
-            self._set_state(BTState.CONNECTING)
-            self.device.connecting = True
-        self.device.emit("changed")
+        if not self._destroyed and not self.device.connecting:
+            connect = not self.device.connected
+            self.device.connect_device(
+                connect,
+                lambda connected: self._connection_finished(connect == connected),
+            )
+
+    def _connection_finished(self, success):
+        if not success:
+            self._set_state(BTState.FAILED)
 
     def on_changed(self, *_):
         if self._destroyed or self.device is None:
             return
 
-        if getattr(self.device, "connected", False):
+        if self.device.connecting:
+            self._set_state(BTState.CONNECTING)
+        elif self.device.connected:
             self._set_state(BTState.CONNECTED)
-        elif self._state == BTState.CONNECTING:
-            self._set_state(BTState.FAILED)
-        else:
+        elif self._state != BTState.FAILED:
             self._set_state(BTState.IDLE)
 
         try:
@@ -232,26 +238,33 @@ class BluetoothDeviceSlot(Box):
     def _set_state(self, state: BTState):
         if self._destroyed:
             return
+        if state == self._state:
+            return
         self._state = state
-        for cls in ["active", "connecting", "failed"]:
+        for cls in ("active", "connecting", "failed"):
             self.remove_style_class(cls)
 
+        icon, tooltip = {
+            BTState.CONNECTED: ("object-select-symbolic", "Connected"),
+            BTState.CONNECTING: ("process-working-symbolic", "Changing connection…"),
+            BTState.FAILED: ("dialog-warning-symbolic", "Connection change failed"),
+            BTState.IDLE: (None, None),
+        }[state]
+        if icon:
+            self.status_icon.set_from_icon_name(icon, Gtk.IconSize.MENU)
+        self.status_icon.set_tooltip_text(tooltip)
+        self.status_icon.set_visible(icon is not None)
         if state == BTState.CONNECTED:
             self.add_style_class("active")
-            self.status_icon.set_visible(False)
         elif state == BTState.CONNECTING:
             self.add_style_class("connecting")
-            self.status_icon.set_visible(False)
         elif state == BTState.FAILED:
             self.add_style_class("failed")
-            self.status_icon.set_visible(False)
-            GLib.timeout_add(5000, self._reset_from_failed)
-        else:
-            self.status_icon.set_visible(False)
+            GLib.timeout_add_seconds(5, self._reset_from_failed)
 
     def _reset_from_failed(self):
-        if not self._destroyed:
-            self._set_state(BTState.IDLE)
+        if not self._destroyed and self._state == BTState.FAILED:
+            self._refresh_state()
         return False
 
     def _on_button_press(self, widget, event):
@@ -334,7 +347,14 @@ class BluetoothConnections(PullToRefreshMixin, Box):
             label="↓ Pull to scan for devices",
             h_align="center",
             visible=False,
-            style="color: #fff; font-size: 12px; padding: 5px;",
+            style_classes=["network-row-status"],
+        )
+
+        self.scan_button = Button(
+            image=Image(icon_name="view-refresh-symbolic", pixel_size=16),
+            tooltip_text="Scan for devices",
+            on_clicked=self._scan_nearby,
+            style_classes=["network-scan-button"],
         )
 
         title_children = []
@@ -352,32 +372,10 @@ class BluetoothConnections(PullToRefreshMixin, Box):
             children=title_children,
         )
 
-        self._switch_lock = False
-
         self.toggle_button = SmoothSwitch(
             name="toggle-button",
             active=self.client.enabled,
             on_user_toggle=self.handle_user_toggle,
-        )
-
-        self._client_signal_ids.append(
-            self.client.connect(
-                "notify::enabled",
-                lambda *_: self.toggle_button.set_active(self.client.enabled),
-            )
-        )
-        self._client_signal_ids.append(
-            self.client.connect("notify::scanning", lambda *_: self.update_scan_label())
-        )
-
-        self._client_signal_ids.append(
-            self.client.connect("device-added", self.update_devices)
-        )
-        self._client_signal_ids.append(
-            self.client.connect("device-removed", self.update_devices)
-        )
-        self._client_signal_ids.append(
-            self.client.connect("notify::connected-devices", self.update_devices)
         )
 
         self._client_signal_ids.append(
@@ -386,7 +384,7 @@ class BluetoothConnections(PullToRefreshMixin, Box):
 
         # Create Devices section
         self.paired_devices_label = Label(
-            label="Devices", h_align="start", name="networks-title"
+            label="Paired Devices", h_align="start", name="networks-title"
         )
         self.paired_devices = Box(
             spacing=4, orientation="vertical", name="known-networks"
@@ -402,7 +400,7 @@ class BluetoothConnections(PullToRefreshMixin, Box):
         self.no_devices_label = Label(
             label="No devices available",
             h_align="center",
-            name="no-networks-label",
+            style_classes=["network-empty-state"],
             visible=False,
         )
 
@@ -437,7 +435,9 @@ class BluetoothConnections(PullToRefreshMixin, Box):
         self.children = [
             CenterBox(
                 start_children=self.title,
-                end_children=self.toggle_button,
+                end_children=Box(
+                    spacing=8, children=[self.scan_button, self.toggle_button]
+                ),
                 name="bluetooth-widget-top",
             ),
             Separator(orientation="h", name="separator"),
@@ -454,62 +454,27 @@ class BluetoothConnections(PullToRefreshMixin, Box):
         self.connect("destroy", self.on_destroy)
         self.connect("unmap", self.on_hide)
 
-        self.client.notify("scanning")
-        self.client.notify("enabled")
-        self.update_devices()
+        self.on_client_changed()
 
     def handle_user_toggle(self, active: bool):
-        self._switch_lock = True
         set_bluetooth_enabled_with_fallback(self.client, active)
-        self.toggle_button.set_active(active)
-        GLib.timeout_add(1500, self._unlock_switch)
-
-    def _unlock_switch(self):
-        self._switch_lock = False
-        if not self._destroyed and getattr(self, "toggle_button", None):
-            self.toggle_button.set_active(self.client.enabled)
-        return False
 
     def on_hide(self, *_):
         """Called when the widget is hidden (popup closed)"""
         self._cancel_pending_refresh()
-        if self.other_devices.get_visible():
-            self.other_devices.set_visible(False)
-            self.other_devices_scrolled.snap_to_size(0)
-            if (
-                self.client
-                and self.client.scanning
-                and hasattr(self.client, "stop_scan")
-            ):
-                self.client.stop_scan()
-
-        self.update_scan_label()
+        self.close_bluetooth()
 
     def toggle_other_devices(self, *_):
-        """Toggle the visibility of other devices section"""
-        current_state = self.other_devices.get_visible()
-        self._cancel_pending_refresh()
-        if current_state:
-            self.other_devices.set_visible(False)
-            self.other_devices_scrolled.snap_to_size(0)
-            self.update_scan_label()
-            if (
-                self.client
-                and self.client.scanning
-                and hasattr(self.client, "stop_scan")
-            ):
-                self.client.stop_scan()
+        if self.other_devices.get_visible():
+            self.close_bluetooth()
         else:
-            self.other_devices.set_visible(True)
-            self.update_scan_label()
-            if (
-                self.client
-                and not self.client.scanning
-                and hasattr(self.client, "scan")
-            ):
-                self.client.scan()
-            # Defer refresh until after the height animation completes
-            idle_add(self._refresh_after_animation)
+            self._scan_nearby()
+
+    def _scan_nearby(self, *_):
+        if self.client.enabled:
+            self.other_devices.show()
+            self.client.scan()
+            self.update_devices()
 
     def open_bluetooth_settings(self, *_):
         """Open Blueman bluetooth manager"""
@@ -542,92 +507,67 @@ class BluetoothConnections(PullToRefreshMixin, Box):
         self._update_in_progress = True
 
         try:
-            current_paired_addresses = {
-                child.device.address
-                for child in self.paired_devices.get_children()
-                if hasattr(child, "device")
-            }
-            current_other_addresses = {
-                child.device.address
-                for child in self.other_devices.get_children()
-                if hasattr(child, "device")
-            }
+            enabled = self.client.enabled
+            self.toggle_button.set_sensitive(bool(self.client.adapters))
+            self.other_devices_button.set_sensitive(enabled)
+            self.scan_button.set_sensitive(enabled and not self.client.scanning)
+            if not enabled and self.other_devices.get_visible():
+                self.close_bluetooth()
 
-            devices = self.client.devices
-            paired_devices = []
-            other_devices = []
-            new_paired_addresses = set()
-            new_other_addresses = set()
-
-            for device in devices:
-                try:
-                    if device.name and device.name != "Unknown":
-                        if device.paired:
-                            paired_devices.append(device)
-                            new_paired_addresses.add(device.address)
-                        else:
-                            other_devices.append(device)
-                            new_other_addresses.add(device.address)
-                except Exception as e:
-                    logger.warning(
-                        f"[Bluetooth] Failed to process device {device}: {e}"
+            devices = sorted(
+                (
+                    device
+                    for device in self.client.devices
+                    if enabled
+                    and (
+                        self.show_hidden_devices
+                        or device.name not in ("", "Unknown", None)
                     )
-                    continue
+                ),
+                key=lambda device: (
+                    not device.connected,
+                    (device.alias or device.name or "").casefold(),
+                ),
+            )
+            paired = [device for device in devices if device.paired or device.connected]
+            nearby = [device for device in devices if device not in paired]
+            rows = {
+                row.device: row
+                for container in (self.paired_devices, self.other_devices)
+                for row in container.get_children()
+            }
+            for container, group in (
+                (self.paired_devices, paired),
+                (self.other_devices, nearby),
+            ):
+                for index, device in enumerate(group):
+                    row = rows.pop(device, None)
+                    if row is None:
+                        row = BluetoothDeviceSlot(device)
+                        container.add(row)
+                    elif row.get_parent() is not container:
+                        row.get_parent().remove(row)
+                        container.add(row)
+                    container.reorder_child(row, index)
 
-            paired_changed = current_paired_addresses != new_paired_addresses
-            other_changed = current_other_addresses != new_other_addresses
+            for row in rows.values():
+                row.destroy()
 
-            if paired_changed or other_changed:
-                existing_paired = {
-                    child.device.address: child
-                    for child in self.paired_devices.get_children()
-                    if hasattr(child, "device")
-                }
-                existing_other = {
-                    child.device.address: child
-                    for child in self.other_devices.get_children()
-                    if hasattr(child, "device")
-                }
-
-                for device in paired_devices:
-                    if not self._destroyed:
-                        if device.address in existing_paired:
-                            slot = existing_paired.pop(device.address)
-                            # update existing
-                            slot.device = device
-                            slot.device.emit("changed")
-                        elif device.address in existing_other:
-                            slot = existing_other.pop(device.address)
-                            slot.device = device
-                            self.other_devices.remove(slot)
-                            self.paired_devices.add(slot)
-                        else:
-                            device_slot = BluetoothDeviceSlot(device)
-                            self.paired_devices.add(device_slot)
-
-                for device in other_devices:
-                    if not self._destroyed:
-                        if device.address in existing_other:
-                            slot = existing_other.pop(device.address)
-                            slot.device = device
-                            slot.device.emit("changed")
-                        elif device.address in existing_paired:
-                            slot = existing_paired.pop(device.address)
-                            slot.device = device
-                            self.paired_devices.remove(slot)
-                            self.other_devices.add(slot)
-                        else:
-                            device_slot = BluetoothDeviceSlot(device)
-                            self.other_devices.add(device_slot)
-
-            if not self._destroyed:
-                has_paired_devices = len(paired_devices) > 0
-                has_other_devices = len(other_devices) > 0
-                has_any_devices = has_paired_devices or has_other_devices
-
-                self.paired_devices_scrolled.set_visible(True)
-                self.no_devices_label.set_visible(not has_any_devices)
-                self.other_devices_button.set_visible(True)  # Always visible
+            self.paired_devices_label.set_visible(bool(paired))
+            self.paired_devices_scrolled.set_visible(bool(paired))
+            self.no_devices_label.set_label(
+                "No Bluetooth adapter"
+                if not self.client.adapters
+                else "Bluetooth is off"
+                if not enabled
+                else "Scanning for devices…"
+                if self.client.scanning
+                else "No paired devices"
+            )
+            self.no_devices_label.set_visible(not paired)
+            if self.other_devices.get_visible():
+                height = self.other_devices.get_preferred_height()[1]
+                self.other_devices_scrolled.snap_to_size(min(height, 300))
 
         except Exception as e:
             logger.error(f"[Bluetooth] Error during update_devices: {e}")
@@ -646,8 +586,7 @@ class BluetoothConnections(PullToRefreshMixin, Box):
 
     def on_client_changed(self, *_):
         """Handle when the bluetooth client state changes"""
-        if getattr(self, "toggle_button", None) and not self._switch_lock:
-            self.toggle_button.set_active(self.client.enabled)
+        self.toggle_button.set_active(self.client.enabled)
 
         self.update_scan_label()
         self.update_devices()
@@ -671,14 +610,14 @@ class BluetoothConnections(PullToRefreshMixin, Box):
                 logger.error(f"[Bluetooth] Failed to close client: {e}")
 
     def close_bluetooth(self):
-        """Called when Bluetooth panel is being closed"""
-        if self.other_devices.get_visible():
-            self.other_devices.set_visible(False)
-            self.other_devices_scrolled.snap_to_size(0)
+        self.other_devices.hide()
+        self.other_devices_scrolled.snap_to_size(0)
+        if self.client and not self._destroyed:
+            self.client.stop_scan()
+        self.update_scan_label()
 
     def _trigger_scan(self):
-        if not self.client.scanning and hasattr(self.client, "scan"):
-            self.client.scan()
+        self.client.toggle_scan()
 
     def _trigger_refresh(self):
         self.force_device_refresh()
