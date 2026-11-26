@@ -43,7 +43,9 @@ def _ensure_widget_modules() -> None:
 _CONFIG_DESKTOP_DIR = os.path.join(
     os.path.dirname(toml_file("desktop.toml")), "desktop"
 )
-_TARGET = Gtk.TargetEntry.new("text/plain", Gtk.TargetFlags.SAME_APP, 0)
+_DRAG_TYPE = "application/x-modus-desktop-widget"
+_TARGET = Gtk.TargetEntry.new(_DRAG_TYPE, Gtk.TargetFlags.SAME_APP, 0)
+_EDGE_SNAP_DISTANCE = 10
 
 
 _user_widget_modules: dict[str, str] = {}
@@ -175,7 +177,8 @@ class DesktopWidgetWindow(WaylandWindow):
 
         self._dragging_key: str | None = None
         self._dragging_eb: Gtk.EventBox | None = None
-        self._drag_drop_success: bool = False
+        self._drag_drop_success = False
+        self._grab_offset = (0.0, 0.0)
         self._initial_build_source = 0
         self._directory_reload_source = 0
         self._input_rebuild_source = 0
@@ -333,20 +336,27 @@ class DesktopWidgetWindow(WaylandWindow):
 
     # right-click context menu
 
-    def _on_window_button_press(self, widget, event: Gdk.EventButton) -> bool:
+    def _on_window_button_press(
+        self, widget, event: Gdk.EventButton, key: str | None = None
+    ) -> bool:
         if event.button == 3:
-            self._show_context_menu(event)
+            self._show_context_menu(event, key)
             return True
         return False
 
-    def _show_context_menu(self, event: Gdk.EventButton) -> None:
+    def _show_context_menu(self, event: Gdk.EventButton, key: str | None) -> None:
         menu = self._context_menu = Gtk.Menu()
 
-        label_text = "Done Edit" if self._edit_mode else "Edit Widgets"
+        label_text = "Done Editing" if self._edit_mode else "Edit Widgets"
         edit_item = Gtk.CheckMenuItem(label=label_text)
         edit_item.set_active(self._edit_mode)
         edit_item.connect("toggled", self._on_edit_toggled)
         menu.append(edit_item)
+
+        if key is not None and self._edit_mode:
+            reset_item = Gtk.MenuItem(label="Reset Widget Position")
+            reset_item.connect("activate", self._reset_widget_position, key)
+            menu.append(reset_item)
 
         menu.connect("deactivate", self._on_context_menu_deactivate)
         menu.show_all()
@@ -361,65 +371,59 @@ class DesktopWidgetWindow(WaylandWindow):
 
     def _on_edit_toggled(self, item) -> None:
         self._edit_mode = item.get_active()
-        for key, eb in self._children.items():
-            sc = eb.get_style_context()
-            if self._edit_mode:
-                sc.add_class("edit-mode")
-                self._setup_applet_drag(eb, key)
-            else:
-                sc.remove_class("edit-mode")
-                eb.drag_source_unset()
+        for eb in self._children.values():
+            self._configure_widget_edit_mode(eb)
 
         if self._edit_mode:
             self.input_shape_combine_region(None)
         else:
             self._schedule_input_rebuild()
 
+    def _reset_widget_position(self, _item, key: str) -> None:
+        if key in self._children:
+            position_manager.remove_override(self._monitor_id, key)
+            self._reposition_all()
+            self._reposition_now()
+
+    def _configure_widget_edit_mode(self, eb: Gtk.EventBox) -> None:
+        style = eb.get_style_context()
+        eb.set_above_child(self._edit_mode)
+        if self._edit_mode:
+            style.add_class("edit-mode")
+            eb.drag_source_set(
+                Gdk.ModifierType.BUTTON1_MASK, [_TARGET], Gdk.DragAction.MOVE
+            )
+        else:
+            style.remove_class("edit-mode")
+            eb.drag_source_unset()
+
     # GTK DnD
 
     def _setup_drag_dest(self) -> None:
-        self.drag_dest_set(
-            Gtk.DestDefaults.ALL,
-            [_TARGET],
-            Gdk.DragAction.MOVE,
-        )
-        target_list = self.drag_dest_get_target_list()
-        if target_list:
-            target_list.add_text_targets(0)
+        self.drag_dest_set(Gtk.DestDefaults.DROP, [_TARGET], Gdk.DragAction.MOVE)
         self.connect("drag-motion", self._on_drag_motion)
-        self.connect("drag-leave", self._on_drag_leave)
         self.connect("drag-data-received", self._on_drag_data_received)
 
-    def _setup_applet_drag(self, eb: Gtk.EventBox, key: str) -> None:
-        eb.drag_source_set(
-            Gdk.ModifierType.BUTTON1_MASK,
-            [_TARGET],
-            Gdk.DragAction.MOVE,
-        )
-        target_list = eb.drag_source_get_target_list()
-        if target_list:
-            target_list.add_text_targets(0)
-        eb.connect("drag-begin", self._on_applet_drag_begin, key)
-        eb.connect("drag-data-get", self._on_applet_drag_data_get, key)
-        eb.connect("drag-end", self._on_applet_drag_end, key)
+    def _on_widget_button_press(self, eb, event: Gdk.EventButton, key: str) -> bool:
+        if self._edit_mode and event.button == 1:
+            self._grab_offset = (event.x, event.y)
+        return self._on_window_button_press(eb, event, key)
 
     def _on_applet_drag_begin(self, eb, ctx, key: str) -> None:
         self._dragging_key = key
         self._dragging_eb = eb
         self._drag_drop_success = False
+        eb.get_style_context().add_class("dragging")
 
-    def _on_applet_drag_data_get(self, eb, ctx, data_obj, info, time, key: str) -> None:
-        data_obj.set_text(f"widget:{key}", -1)
+    def _on_applet_drag_data_get(self, eb, ctx, data_obj, info, time) -> None:
+        data_obj.set(data_obj.get_target(), 8, b"move")
 
-    def _on_applet_drag_end(self, eb, ctx, key: str) -> None:
+    def _on_applet_drag_end(self, eb, ctx) -> None:
+        if self._dragging_eb is not eb:
+            return
+        eb.get_style_context().remove_class("dragging")
         if not self._drag_drop_success:
-            # Reposition with move(), not remove()+put(): removing and
-            # re-adding a Gtk.Fixed child does not repaint in this window.
-            self._fixed.move(
-                eb,
-                getattr(eb, "_target_x", 0),
-                getattr(eb, "_target_y", 0),
-            )
+            self._fixed.move(eb, eb._target_x, eb._target_y)
             self._reposition_now()
         self._dragging_key = None
         self._dragging_eb = None
@@ -432,63 +436,56 @@ class DesktopWidgetWindow(WaylandWindow):
         # allocation until a full rebuild. queue the window to re-allocate.
         self.queue_resize()
 
+    @staticmethod
+    def _snap_to_edge(position: float, limit: int) -> int:
+        if limit <= 0:
+            return 0
+        position = max(0, min(limit, round(position)))
+        nearest_edge = 0 if position <= limit / 2 else limit
+        if abs(position - nearest_edge) <= _EDGE_SNAP_DISTANCE:
+            return nearest_edge
+        return position
+
+    def _drag_position(self, eb: Gtk.EventBox, x: int, y: int) -> tuple[int, int]:
+        alloc = eb.get_allocation()
+        grab_x, grab_y = self._grab_offset
+        return (
+            self._snap_to_edge(x - grab_x, self._win_w - alloc.width),
+            self._snap_to_edge(y - grab_y, self._win_h - alloc.height),
+        )
+
+    def _local_drag_widget(self, ctx) -> Gtk.EventBox | None:
+        eb = self._dragging_eb
+        if self._edit_mode and eb is not None and Gtk.drag_get_source_widget(ctx) is eb:
+            return eb
+        return None
+
     def _on_drag_motion(self, widget, ctx, x, y, time) -> bool:
-        targets = [t.name() for t in ctx.list_targets()]
-        if "text/plain" not in targets or self._dragging_key is None:
+        eb = self._local_drag_widget(ctx)
+        if eb is None:
             Gdk.drag_status(ctx, 0, time)
             return True
-        eb = self._dragging_eb
-        if eb is not None:
-            aw = eb.get_allocation().width or eb.get_preferred_width()[1]
-            ah = eb.get_allocation().height or eb.get_preferred_height()[1]
-            nx = max(0, min(self._win_w - aw, int(x - aw / 2)))
-            ny = max(0, min(self._win_h - ah, int(y - ah / 2)))
-            self._fixed.move(eb, nx, ny)
-            self._reposition_now()
+        self._fixed.move(eb, *self._drag_position(eb, x, y))
+        self._reposition_now()
         Gdk.drag_status(ctx, Gdk.DragAction.MOVE, time)
         return True
 
-    def _on_drag_leave(self, widget, ctx, time) -> None:
-        pass
-
     def _on_drag_data_received(self, widget, ctx, x, y, data, info, time) -> None:
-        payload = (data.get_text() or "") if data else ""
-        if not payload.startswith("widget:"):
+        eb = self._local_drag_widget(ctx)
+        key = self._dragging_key
+        if eb is None or key is None or data.get_length() <= 0:
             Gtk.drag_finish(ctx, False, False, time)
             return
 
-        key = payload.split(":", 1)[1]
-        eb = self._children.get(key)
-        if eb is None:
-            Gtk.drag_finish(ctx, False, False, time)
-            return
-
-        aw = eb.get_allocation().width or eb.get_preferred_width()[1]
-        ah = eb.get_allocation().height or eb.get_preferred_height()[1]
-        new_x = max(0, min(self._win_w - aw, int(x - aw / 2)))
-        new_y = max(0, min(self._win_h - ah, int(y - ah / 2)))
-
-        eb._target_x = new_x
-        eb._target_y = new_y
-
-        if self._win_w > 1 and self._win_h > 1:
-            position_manager.save_position(
-                self._monitor_id,
-                key,
-                new_x / self._win_w,
-                new_y / self._win_h,
-            )
-
-        # move() instead of remove()+put(): the latter does not repaint in a
-        # layer-shell window, so the new position would only appear after a
-        # restart. move() on the already-attached child repaints immediately.
+        new_x, new_y = self._drag_position(eb, x, y)
+        eb._target_x, eb._target_y = new_x, new_y
+        position_manager.save_position(
+            self._monitor_id, key, new_x / self._win_w, new_y / self._win_h
+        )
         self._fixed.move(eb, new_x, new_y)
         self._reposition_now()
-        eb.show()
-
         self._drag_drop_success = True
         Gtk.drag_finish(ctx, True, False, time)
-        self._schedule_input_rebuild()
 
     # size allocate
 
@@ -527,21 +524,23 @@ class DesktopWidgetWindow(WaylandWindow):
             eb = self._children.get(key)
             if eb is None:
                 continue
-            px = int(entry["px"] * self._win_w)
-            py = int(entry["py"] * self._win_h)
-            aw = eb.get_allocation().width or eb.get_preferred_width()[1]
-            ah = eb.get_allocation().height or eb.get_preferred_height()[1]
+            px = round(entry["px"] * self._win_w)
+            py = round(entry["py"] * self._win_h)
+            aw = max(eb.get_allocated_width(), eb.get_preferred_width()[0])
+            ah = max(eb.get_allocated_height(), eb.get_preferred_height()[0])
             px = max(0, min(self._win_w - aw, px))
             py = max(0, min(self._win_h - ah, py))
 
             eb._target_x = px
             eb._target_y = py
-            self._fixed.remove(eb)
-            self._fixed.put(eb, px, py)
+            self._fixed.move(eb, px, py)
 
     # widget management
 
     def _destroy_widget(self, container: Gtk.EventBox) -> None:
+        if self._dragging_eb is container:
+            self._dragging_eb = None
+            self._dragging_key = None
         child = container.get_child()
         if child is not None:
             # Run Python widget teardown before destroying its GTK container.
@@ -568,20 +567,7 @@ class DesktopWidgetWindow(WaylandWindow):
             if cls is None:
                 logger.warning(f"[DesktopWidgetService] unknown widget key {key!r}")
                 continue
-            try:
-                widget = cls()
-                w_px, h_px = DesktopWidgetRegistry.get_widget_size(key)
-                widget.set_size_request(w_px, h_px)
-
-                eb = Gtk.EventBox()
-                eb.set_size_request(w_px, h_px)
-                eb.add(widget)
-                eb.show_all()
-
-                self._fixed.put(eb, 0, 0)
-                self._children[key] = eb
-            except Exception as e:
-                logger.error(f"[DesktopWidgetService] failed to build {key!r}: {e}")
+            self.add_widget(key, entry["px"], entry["py"])
 
         self._reposition_all()
         self._force_refresh()
@@ -601,9 +587,17 @@ class DesktopWidgetWindow(WaylandWindow):
             eb = Gtk.EventBox()
             eb.set_size_request(w_px, h_px)
             eb.add(widget)
+            eb.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+            eb.connect("button-press-event", self._on_widget_button_press, key)
+            eb.connect("drag-begin", self._on_applet_drag_begin, key)
+            eb.connect("drag-data-get", self._on_applet_drag_data_get)
+            eb.connect("drag-end", self._on_applet_drag_end)
+            self._configure_widget_edit_mode(eb)
             eb.show_all()
 
-            self._fixed.put(eb, int(px * self._win_w), int(py * self._win_h))
+            eb._target_x = max(0, min(self._win_w - w_px, round(px * self._win_w)))
+            eb._target_y = max(0, min(self._win_h - h_px, round(py * self._win_h)))
+            self._fixed.put(eb, eb._target_x, eb._target_y)
             self._children[key] = eb
             self._schedule_input_rebuild()
         except Exception as e:

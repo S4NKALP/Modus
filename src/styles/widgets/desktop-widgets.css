@@ -246,14 +246,15 @@
   font-weight: 600;
 }
 
-/* Desktop widget edit mode & DnD */
+/* Desktop widget edit mode */
 .edit-mode {
-  border: 2px dashed @glass-accent;
+  outline: 2px dashed @glass-accent;
+  outline-offset: -2px;
   border-radius: apply(radius-lg);
-  transition: all apply(transition-fast);
 }
 
-.edit-mode:hover {
-  border-color: @glass-text;
-  background-color: alpha(@glass-accent, 0.08);
+.edit-mode:hover,
+.edit-mode.dragging {
+  outline-color: @glass-text;
+  outline-style: solid;
 }

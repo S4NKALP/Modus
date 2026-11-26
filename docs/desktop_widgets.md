@@ -10,7 +10,7 @@ Copy the example widget:
 cp examples/desktop/example.py config/desktop/example.py
 ```
 
-The widget appears on your desktop immediately. Edit positions by dragging in edit mode (right-click desktop → Edit Widgets) or by editing `config/desktop.toml`.
+The widget appears on your desktop immediately. Edit positions by dragging in edit mode (right-click a widget → Edit Widgets) or by editing `config/desktop.toml`.
 
 ## How It Works
 
@@ -90,10 +90,11 @@ DesktopWidgetRegistry.register(
 
 ### Edit Mode (Drag and Drop)
 
-1. Right-click desktop → **Edit Widgets**
-2. Drag widgets to new positions
-3. Right-click → **Done Edit**
-4. Positions save to `config/desktop.toml`
+1. Right-click a widget and choose **Edit Widgets**.
+2. Grab any part of a widget and drag it. It snaps near the edges of its monitor.
+3. Drop it to save its position to `config/desktop.toml`. Press **Esc** during a drag to return it to its previous position.
+4. To restore a widget's default position, right-click it in edit mode and choose **Reset Widget Position**.
+5. Right-click and choose **Done Editing** when finished.
 
 ### Config File
 
