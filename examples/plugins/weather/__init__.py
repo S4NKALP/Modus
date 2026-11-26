@@ -16,7 +16,7 @@ Usage:
 
   Open spotlight and type "wth london" or just "london".
   After editing, deep-reload:
-    fabric-cli exec modus1 'deep_reload weather'
+    fabric-cli exec modus 'deep_reload weather'
 """
 
 import os

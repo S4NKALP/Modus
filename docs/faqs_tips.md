@@ -40,7 +40,7 @@ Update `general.weather_location` in `config.toml` (e.g., `"London, UK"` or
 - Run `journalctl --user -f -t modus` and look for `[PluginLoader]` errors
 - Make sure the file has `PLUGIN = YourClassName` at the bottom
 - If using dependencies, ensure `uv` is installed
-- After editing, run `fabric-cli exec modus1 'deep_reload your_plugin_id'`
+- After editing, run `fabric-cli exec modus 'deep_reload your_plugin_id'`
 
 ### 7. Plugin has dependencies but they aren't installed?
 
@@ -115,7 +115,7 @@ If keybinds still don't work:
 - **Deep Reload a Plugin**: After editing `config/plugins/hello.py`:
 
   ```bash
-  fabric-cli exec modus1 'deep_reload hello'
+  fabric-cli exec modus 'deep_reload hello'
   ```
 
   No Modus restart required. Works with all plugins.
@@ -123,7 +123,7 @@ If keybinds still don't work:
 - **Test a Plugin from Terminal**:
 
   ```bash
-  fabric-cli exec modus1 'wth london'
+  fabric-cli exec modus 'wth london'
   ```
 
   Routes to the weather plugin's `search()` and prints results to the Modus log.

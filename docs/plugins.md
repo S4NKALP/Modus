@@ -163,7 +163,7 @@ class HelloPlugin(SpotlightPlugin):
 PLUGIN = HelloPlugin
 ```
 
-Test: `fabric-cli exec modus1 'deep_reload hello'`
+Test: `fabric-cli exec modus 'deep_reload hello'`
 
 ### Google / YouTube / Link Opener (keyword-only, shell-safe)
 
@@ -320,7 +320,7 @@ examples/plugins/weather/
 Copy to plugins dir and try:
 ```bash
 cp -r examples/plugins/weather config/plugins/weather
-fabric-cli exec modus1 'deep_reload weather'
+fabric-cli exec modus 'deep_reload weather'
 ```
 
 Now type `wth london` in spotlight.
@@ -446,7 +446,7 @@ Only one `requirements.txt` per plugin is consulted. The venv persists across re
 The fastest way to develop a plugin:
 
 1. Edit your plugin file
-2. Run `fabric-cli exec modus1 'deep_reload your_plugin_id'`
+2. Run `fabric-cli exec modus 'deep_reload your_plugin_id'`
 3. Open spotlight and test
 
 No Modus restart needed.
@@ -459,23 +459,23 @@ cp -r examples/plugins/weather config/plugins/weather
 
 # --- First iteration ---
 vim config/plugins/weather/__init__.py
-fabric-cli exec modus1 'deep_reload weather'
+fabric-cli exec modus 'deep_reload weather'
 
 # --- Watch logs ---
 journalctl -f --user -t modus
 
 # --- Second iteration ---
 vim config/plugins/weather/__init__.py
-fabric-cli exec modus1 'deep_reload weather'
+fabric-cli exec modus 'deep_reload weather'
 
 # --- Test output from terminal ---
-fabric-cli exec modus1 'wth london'
+fabric-cli exec modus 'wth london'
 ```
 
 ### Deep reload under the hood
 
 ```
-fabric-cli exec modus1 'deep_reload weather'
+fabric-cli exec modus 'deep_reload weather'
 ```
 
 1. `Spotlight.handle_external("deep_reload", "weather")` catches the built-in command
@@ -490,7 +490,7 @@ fabric-cli exec modus1 'deep_reload weather'
 ### Check from terminal without UI
 
 ```bash
-fabric-cli exec modus1 'your_plugin_id some_query'
+fabric-cli exec modus 'your_plugin_id some_query'
 ```
 
 This routes to the plugin via keyword match or direct id lookup.
@@ -517,7 +517,7 @@ def handle_external(self, command: str, args: str) -> None:
 
 Hyprland config:
 ```lua
-["SUPER + M"] = "fabric-cli exec modus1 'myplugin some_argument'"
+["SUPER + M"] = "fabric-cli exec modus 'myplugin some_argument'"
 ```
 
 ## Tips
@@ -530,4 +530,4 @@ Hyprland config:
 - **Use `spawn_detached` from `utils.functions`** to launch background processes without blocking.
 - **Use `thread()` from `utils.functions`** for background work from `initialize()` or `handle_external()`.
 - **Set `OPENWEATHER_API_KEY`** in your Hyprland env for the weather example.
-- **Test from terminal**: `fabric-cli exec modus1 'deep_reload your_plugin_id'`
+- **Test from terminal**: `fabric-cli exec modus 'deep_reload your_plugin_id'`

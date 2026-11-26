@@ -5,7 +5,7 @@ Usage:
 
   Then open spotlight and type "hi" or "hello".
   Or deep-reload from terminal:
-    fabric-cli exec modus1 'deep_reload hello'
+    fabric-cli exec modus 'deep_reload hello'
 """
 
 from typing import Any
