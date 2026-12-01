@@ -23,7 +23,7 @@ dependencies = [
     "keyrings-alt==5.0.2",
     "psutil==7.2.2",
     "python-pam==2.1.1",
-    "tomlkit==0.15.2",
+    "tomlkit==0.15.3",
 ]
 
 [project.urls]
